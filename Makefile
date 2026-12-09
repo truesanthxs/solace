@@ -8,7 +8,7 @@ DISK_IMG := $(BUILD_DIR)/solace.img
 STAGE1_SRC := boot/stage1/boot.asm
 STAGE2_SRC := boot/stage2/stage2.asm
 IMAGE_TOOL := scripts/boot_image.py
-STAGE2_SECTORS := 1
+STAGE2_SECTORS := 2
 
 .PHONY: all run clean verify debug
 

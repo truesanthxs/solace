@@ -5,7 +5,7 @@ BITS 16
 ORG 0x7C00
 
 %ifndef STAGE2_SECTORS
-%define STAGE2_SECTORS 1       ; Keep in sync with the Makefile image layout.
+%define STAGE2_SECTORS 2       ; Keep in sync with the Makefile image layout.
 %endif
 
 STAGE2_SEGMENT      equ 0x0000
