@@ -3,3 +3,4 @@
 *.img
 *.iso
 *.log
+__pycache__/
