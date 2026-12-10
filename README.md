@@ -1,133 +1,139 @@
 # Solace
 
-Solace is an experimental operating system built from scratch, with a long-term goal of becoming a functional 32-bit x86 system. The project advances through small, tested milestones.
+Solace is an experimental operating system built from scratch, with a long-term goal of becoming a functional 32-bit x86 system. The project advances through small, testable milestones.
 
-**Current development version:** v0.3.0 — Protected Mode Transition
+**Current development version:** v0.4.0 — C Kernel Integration
 
 ## Status
 
-The BIOS boot path now loads a second-stage assembly program, enables and verifies the A20 line, loads a flat Global Descriptor Table, and transitions the CPU from 16-bit Real Mode to 32-bit Protected Mode. Stage 2 initializes 32-bit segment registers and a stack, writes a status screen directly to VGA text memory, and halts. This milestone does not contain a C kernel.
+Version 0.4.0 adds the first freestanding i386 C kernel, an Assembly entry point, a linker script, BIOS kernel loading, and a minimal VGA text driver. The kernel is intended to display its own startup screen after Stage 2 transfers execution in 32-bit Protected Mode. It does not yet provide interrupts, memory management, drivers beyond VGA text output, or other operating-system services.
 
-## What changed in v0.3.0
+The `i686-elf` cross-compiler is required to build the kernel. It is not installed in the current development environment, so the complete kernel build and end-to-end QEMU verification remain pending until the toolchain is available. The build deliberately does not fall back to the host compiler.
 
-- Added A20 enablement through the fast A20 gate, with a BIOS INT 15h fallback and an address-alias verification.
-- Added a flat GDT with ring-0 32-bit code and data descriptors.
-- Added the Protected Mode transition, 32-bit stack, and direct VGA text output.
-- Expanded the Stage 2 reservation from one to two floppy sectors to fit the transition code.
-- Extended verification and documentation for the updated disk and memory layouts.
+## Architecture and boot sequence
 
-## Technologies and dependencies
+1. BIOS loads the 512-byte Stage 1 boot sector at `0x7C00`.
+2. Stage 1 saves the BIOS drive number, then loads the two-sector Stage 2 payload from CHS `0:0:2` into `0000:8000`.
+3. Stage 2 initializes Real Mode, reads the fixed kernel reservation from disk one sector at a time through BIOS INT 13h, and retries failures. Kernel reads happen before Protected Mode.
+4. Stage 2 enables and verifies A20, loads the flat GDT, sets `CR0.PE`, and far-jumps into 32-bit Protected Mode.
+5. Stage 2 initializes the flat data selectors and stack, then jumps to the loaded kernel entry at `0x10000`.
+6. The kernel Assembly `_start` reinitializes segment registers and the stack, clears `.bss`, and calls C `kernel_main` using the i386 cdecl calling convention.
+7. The C kernel initializes the VGA driver, displays the startup screen, and halts. If `kernel_main` returns, the Assembly entry point halts safely.
 
-- x86 BIOS boot, 16-bit Real Mode, and 32-bit Protected Mode
-- NASM flat-binary assembler
-- GNU Make
-- QEMU system emulator
-- Python 3 for image construction and verification
-
-On Debian or Ubuntu, install the required tools with:
-
-```sh
-sudo apt update
-sudo apt install nasm make python3 qemu-system-x86
-```
-
-## Build and verify
-
-```sh
-make
-make verify
-```
-
-The build assembles Stage 1 and Stage 2 and creates `build/solace.img`, a 1.44 MB floppy image. Verification checks the 512-byte Stage 1 size and `55 AA` signature, Stage 2's two-sector size limit, image capacity, exact stage placement, reserved-sector padding, and zero-filled remaining image.
-
-## Run and debug in QEMU
-
-```sh
-make run
-```
-
-QEMU boots the floppy image with its legacy BIOS. The Protected Mode success screen is written by 32-bit code directly to VGA text memory at `0xB8000`. The system halts after printing the screen; close QEMU to exit.
-
-To start a paused QEMU VM with a GDB stub on port 1234 and an interrupt/reset log:
-
-```sh
-make debug
-```
-
-Connect GDB to `localhost:1234` and continue execution to debug the boot path.
-
-## Boot sequence
-
-1. The BIOS loads Stage 1 at physical address `0x7C00` and starts in 16-bit Real Mode.
-2. Stage 1 initializes the real-mode segments and stack, saves the BIOS boot drive from `DL`, and reads two sectors from floppy CHS `0:0:2` using INT 13h. It retries failed reads and reports an error if loading cannot complete.
-3. Stage 1 loads Stage 2 at `0000:8000` and transfers control with a far jump.
-4. Stage 2 initializes its real-mode environment and selects BIOS text mode. It enables A20 through port `0x92` (clearing the reset bit), verifies that addresses `0x00000500` and `0x100500` do not alias, and tries BIOS INT 15h `AX=2401h` if verification fails.
-5. Stage 2 loads the GDT, sets `CR0.PE`, and makes a far jump to the 32-bit code selector. It loads all data segment registers, sets `ESP`, and writes the success display without BIOS calls.
-6. The CPU remains in 32-bit Protected Mode with interrupts disabled and halts safely.
-
-A20 permits the processor to address memory above 1 MiB without wrapping through the 1 MiB boundary. The verifier saves and restores the probe bytes, so checking the A20 line leaves the tested memory unchanged.
-
-## GDT
-
-The GDT contains three entries and has a 24-byte limit:
-
-| Selector | Descriptor | Base | Effective limit | Access | Flags |
-| --- | --- | --- | --- | --- | --- |
-| `0x00` | Null | — | — | — | — |
-| `0x08` | Ring-0 32-bit code | `0x00000000` | 4 GiB | `0x9A` | `0xC` (4 KiB granularity, 32-bit default size) |
-| `0x10` | Ring-0 32-bit data | `0x00000000` | 4 GiB | `0x92` | `0xC` (4 KiB granularity, 32-bit default size) |
-
-Both descriptors use a 20-bit limit of `0xFFFFF`, expanded to 4 GiB by the granularity flag. The GDT is stored in the loaded Stage 2 binary and its linear base is supplied to `LGDT`.
-
-## Disk layout
-
-The image uses standard 1.44 MB floppy geometry: 80 cylinders, 2 heads, 18 sectors per track, and 512 bytes per sector.
-
-| Location | Contents |
-| --- | --- |
-| LBA 0 / CHS `0:0:1` | 512-byte Stage 1 boot sector and `55 AA` signature |
-| LBA 1–2 / CHS `0:0:2`–`0:0:3` | Stage 2 binary, padded to two sectors |
-| Remaining sectors | Zero-filled |
-
-The Stage 2 binary must fit in the 1,024-byte reservation. The build passes the same `STAGE2_SECTORS=2` value to Stage 1 and the image builder; oversized payloads are rejected instead of truncated.
+The GDT uses selector `0x08` for 32-bit ring-0 code and `0x10` for ring-0 data. Stage 2 enables A20 through port `0x92`, verifies that low and high memory addresses no longer alias, and uses BIOS INT 15h as a fallback. A20 allows addressing above 1 MiB without wraparound; this milestone enables it before the mode transition even though the initial kernel is loaded below 1 MiB. BIOS interrupts are used only before entering Protected Mode.
 
 ## Memory layout
 
 | Physical address | Use |
 | --- | --- |
-| `0x00000`–`0x004FF` | Real-mode low memory and BIOS data area |
-| `0x00500` and `0x100500` | Temporary A20 alias probe bytes; saved and restored |
 | `0x07C00`–`0x07DFF` | Stage 1 boot sector |
-| Below `0x07C00` | Downward-growing Real Mode stack (`SS:SP = 0000:7C00`) |
-| `0x08000`–`0x083FF` | Stage 2 load reservation (1,024 bytes) |
-| Within Stage 2 | GDT and GDT pointer; current QEMU GDT base `0x08158` |
-| Below `0x90000` | Downward-growing Protected Mode stack; initial `ESP=0x90000` |
+| Below `0x07C00` | Real Mode stack (`SS:SP = 0000:7C00`) |
+| `0x08000`–`0x083FF` | Stage 2 two-sector load area; includes GDT |
+| `0x10000`–`0x11FFF` | Kernel disk load reservation (8 KiB) |
+| `0x10000` | Kernel `_start` and linker entry address |
+| Up to `0x80000` | Maximum linked kernel memory end, enforced by the linker script |
+| Below `0x90000` | Protected Mode stack; initial `ESP=0x90000` |
 | `0xB8000`–`0xB8F9F` | 80x25 VGA text buffer |
 
-The Protected Mode stack is in conventional RAM below the 640 KiB VGA/ROM region and does not overlap either boot stage or the GDT. No memory manager is present.
+The kernel reservation and memory limit keep the kernel clear of Stage 1, Stage 2/GDT, and the Protected Mode stack. The flat binary omits ELF `.bss`; `_start` clears the linker-provided BSS range before calling C code.
 
-## Project structure
+## Disk image layout
+
+The build creates a 1.44 MB floppy image with 80 cylinders, 2 heads, 18 sectors per track, and 512 bytes per sector.
+
+| LBA | CHS | Contents |
+| --- | --- | --- |
+| 0 | `0:0:1` | Stage 1, exactly 512 bytes, ending in `55 AA` |
+| 1–2 | `0:0:2`–`0:0:3` | Stage 2, reserved size 1,024 bytes |
+| 3–18 | `0:0:4` through `0:1:1` | Kernel, reserved size 8,192 bytes |
+| 19 onward | Remaining floppy sectors | Zero-filled |
+
+The shared build values are `STAGE2_SECTORS=2`, `KERNEL_START_LBA=3`, and `KERNEL_SECTORS=16`. Stage 2 reads each kernel sector separately and converts its LBA to CHS, so an individual BIOS read never crosses a track. The image builder rejects oversized payloads and verifies that every binary appears at the configured offset without truncation.
+
+## Kernel structure
 
 ```text
-boot/stage1/boot.asm    BIOS boot sector and disk reader
-boot/stage2/stage2.asm  A20, GDT, Protected Mode entry, and VGA status output
-scripts/boot_image.py   Build and verify the floppy image
-Makefile                Assemble, verify, run, debug, and clean targets
-README.md               Project status and implementation notes
-LICENSE                 MIT license
-.gitignore              Excludes generated artifacts
-build/                  Generated files (not tracked)
+boot/stage1/boot.asm              512-byte BIOS loader for Stage 2
+boot/stage2/stage2.asm            Kernel disk reader and Protected Mode handoff
+kernel/arch/i386/entry.asm        32-bit entry, BSS initialization, cdecl call
+kernel/drivers/vga/vga.c          Minimal VGA text driver
+kernel/drivers/vga/vga.h          VGA driver interface
+kernel/include/types.h            Freestanding integer and size types
+kernel/kernel.c                   C kernel_main and startup screen
+kernel/linker.ld                  ELF layout, entry, symbols, and memory assertion
+scripts/boot_image.py             Build and verify the floppy image
+Makefile                          Cross-build, verify, run, debug, and clean targets
+build/                            Generated binaries, ELF, and image (not tracked)
 ```
 
-## Verification results
+The linker script places the ELF entry at the same `KERNEL_LOAD_ADDRESS` used by Stage 2 and the image build. It orders `.text`, `.rodata`, `.data`, and `.bss`, exports BSS and kernel boundary symbols, and rejects a kernel memory image that would reach the Protected Mode stack safety limit. `objcopy` turns the linked ELF into the raw disk payload while preserving the ELF for inspection and debugging.
 
-The v0.3.0 implementation was built and verified with NASM, Make, Python, and QEMU. QEMU displayed the requested VGA screen and remained in its halt loop. Its monitor reported `CR0=0x00000011` (PE set, paging clear), `CS=0x0008` with a 32-bit code descriptor, `DS/ES/FS/GS/SS=0x0010`, `ESP=0x00090000`, and `A20=1`. It also reported the loaded GDT at `0x00008150` with limit `0x0017`.
+## Cross-compiler setup on Arch Linux
 
-## Limitations and roadmap
+Install the native build and emulator dependencies:
 
-The system remains a small assembly boot path. It has no IDT or interrupt handlers; interrupts stay disabled after the transition. There is no C kernel, paging, memory management, kernel heap, device driver, filesystem, multitasking, user mode, system call, or shell. The display is a minimal VGA text writer, and A20 support is verified only in the current BIOS/QEMU environment.
+```sh
+sudo pacman -S --needed nasm make python qemu-system-x86
+```
+
+The required `i686-elf-gcc`, `i686-elf-ld`, `i686-elf-objcopy`, and `i686-elf-readelf` tools are not present in this environment. Install Arch's cross-toolchain build prerequisites:
+
+```sh
+sudo pacman -S --needed base-devel gmp libmpc mpfr
+```
+
+Build GNU Binutils and GCC from matching upstream source releases for target `i686-elf`; install the toolchain under a user prefix rather than replacing the system compiler. For example:
+
+```sh
+export TARGET=i686-elf
+export PREFIX="$HOME/opt/cross"
+export PATH="$PREFIX/bin:$PATH"
+# Download and unpack matching GNU Binutils and GCC source releases under ~/src.
+cd ~/src
+mkdir build-binutils && cd build-binutils
+../binutils-<version>/configure --target="$TARGET" --prefix="$PREFIX" \
+  --with-sysroot --disable-nls --disable-werror
+make -j"$(nproc)" && make install
+cd ~/src
+mkdir build-gcc && cd build-gcc
+../gcc-<version>/configure --target="$TARGET" --prefix="$PREFIX" \
+  --disable-nls --enable-languages=c --without-headers
+make -j"$(nproc)" all-gcc all-target-libgcc
+make install-gcc install-target-libgcc
+```
+
+Then confirm `i686-elf-gcc --version`, `i686-elf-ld --version`, `i686-elf-objcopy --version`, and `i686-elf-readelf --version` work. The GCC setup must be freestanding and headerless (`--target=i686-elf --without-headers --enable-languages=c`). The [OSDev GCC cross-compiler guide](https://wiki.osdev.org/GCC_Cross-Compiler) documents the Binutils/GCC build sequence; Arch's [cross-toolchain packaging guidance](https://wiki.archlinux.org/title/Cross-compiling_tools_package_guidelines) explains target-prefixed tool naming.
+
+The project will fail with a direct missing-tool message instead of silently using host `gcc`. No Linux system headers or runtime are used by the kernel.
+
+## Build, verify, run, and debug
+
+```sh
+make                 # Build boot stages, ELF kernel, flat payload, and floppy image
+make bootloader      # Build the BIOS boot stages only
+make kernel          # Build the ELF and raw kernel payload
+make verify          # Check ELF target/entry, payload sizes, and disk placement
+make run             # Boot the complete image in QEMU
+make debug           # Start QEMU paused with GDB stub on port 1234
+make clean           # Remove build/
+```
+
+Kernel compilation uses the `i686-elf-gcc` cross-compiler with 32-bit freestanding, no-PIE, no-stack-protector, no-runtime flags and warning checks. The linker and binary conversion use `i686-elf-ld` and `i686-elf-objcopy`. NASM assembles the BIOS stages and 32-bit entry object.
+
+## VGA driver and startup screen
+
+The C driver writes character/attribute words directly to VGA memory. It supports clearing the 80x25 screen, setting an attribute, writing characters and strings, carriage returns, line breaks, automatic wrapping, and scrolling when output reaches the last row. The kernel screen reports version, architecture, BIOS boot mode, Protected Mode, C as the kernel language, and successful initialization.
+
+## Verification status and limitations
+
+Stage 1 and Stage 2 assemble successfully; Stage 1 remains exactly 512 bytes with the correct signature. The full v0.4.0 ELF, raw kernel, disk image, and QEMU handoff have not yet been built or run because the required `i686-elf` toolchain is missing. After installing it, run the commands above and inspect the ELF header and QEMU/GDB state before treating the milestone as verified.
+
+This milestone adds no IDT, interrupt handlers, PIC/PIT, keyboard or mouse input, paging, memory manager, heap, filesystem, shell, multitasking, user mode, system calls, ELF loading, or networking. Interrupts remain disabled after the Protected Mode transition.
+
+## Roadmap
 
 - **v0.1.0 — First Boot:** initial BIOS boot sector.
-- **v0.2.0 — Disk Loading:** two-stage BIOS boot and fixed-location Stage 2.
-- **v0.3.0 — Protected Mode Transition:** A20, GDT, 32-bit entry, and VGA status display (current).
-- **v0.4.0:** future milestone; scope to be defined.
+- **v0.2.0 — Disk Loading:** two-stage BIOS boot.
+- **v0.3.0 — Protected Mode Transition:** A20, GDT, and 32-bit entry.
+- **v0.4.0 — C Kernel Integration:** freestanding C kernel and VGA startup screen (current; toolchain verification pending).
+- **v0.5.0:** future milestone; scope to be defined.

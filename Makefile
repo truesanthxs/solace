@@ -1,18 +1,47 @@
 NASM ?= nasm
 QEMU ?= qemu-system-i386
 PYTHON ?= python3
+CROSS_GCC ?= i686-elf-gcc
+CROSS_LD ?= i686-elf-ld
+CROSS_OBJCOPY ?= i686-elf-objcopy
+CROSS_READELF ?= i686-elf-readelf
+
 BUILD_DIR := build
 STAGE1_BIN := $(BUILD_DIR)/stage1.bin
 STAGE2_BIN := $(BUILD_DIR)/stage2.bin
+KERNEL_DIR := $(BUILD_DIR)/kernel
+KERNEL_ENTRY_OBJ := $(KERNEL_DIR)/arch/i386/entry.o
+KERNEL_C_OBJS := $(KERNEL_DIR)/kernel.o $(KERNEL_DIR)/drivers/vga/vga.o
+KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_C_OBJS)
+KERNEL_ELF := $(KERNEL_DIR)/kernel.elf
+KERNEL_BIN := $(KERNEL_DIR)/kernel.bin
 DISK_IMG := $(BUILD_DIR)/solace.img
 STAGE1_SRC := boot/stage1/boot.asm
 STAGE2_SRC := boot/stage2/stage2.asm
 IMAGE_TOOL := scripts/boot_image.py
+
+# These values are passed to Stage 2, the linker script, and the image builder.
 STAGE2_SECTORS := 2
+KERNEL_START_LBA := 3
+KERNEL_SECTORS := 16
+KERNEL_LOAD_ADDRESS := 0x10000
+KERNEL_MEMORY_LIMIT := 0x80000
 
-.PHONY: all run clean verify debug
+KERNEL_CFLAGS := -m32 -std=gnu11 -O2 -g -Wall -Wextra \
+	-ffreestanding -fno-builtin -fno-stack-protector \
+	-fno-pie -fno-pic -fno-unwind-tables \
+	-fno-asynchronous-unwind-tables -nostdlib \
+	-Ikernel/include -Ikernel/drivers/vga
 
-all: $(DISK_IMG)
+.PHONY: all bootloader kernel image run verify clean debug check-toolchain
+
+all: image
+
+bootloader: $(STAGE1_BIN) $(STAGE2_BIN)
+
+kernel: $(KERNEL_ELF) $(KERNEL_BIN)
+
+image: $(DISK_IMG)
 
 $(BUILD_DIR):
 	@mkdir -p $@
@@ -21,15 +50,62 @@ $(STAGE1_BIN): $(STAGE1_SRC) Makefile | $(BUILD_DIR)
 	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
 	@$(NASM) -f bin -D STAGE2_SECTORS=$(STAGE2_SECTORS) -o $@ $< || { echo "Error: failed to assemble Stage 1 ($<)." >&2; exit 1; }
 
-$(STAGE2_BIN): $(STAGE2_SRC) | $(BUILD_DIR)
+$(STAGE2_BIN): $(STAGE2_SRC) Makefile | $(BUILD_DIR)
 	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
-	@$(NASM) -f bin -o $@ $< || { echo "Error: failed to assemble Stage 2 ($<)." >&2; exit 1; }
+	@$(NASM) -f bin \
+		-D STAGE2_SECTORS=$(STAGE2_SECTORS) \
+		-D KERNEL_START_LBA=$(KERNEL_START_LBA) \
+		-D KERNEL_SECTORS=$(KERNEL_SECTORS) \
+		-D KERNEL_LOAD_ADDRESS=$(KERNEL_LOAD_ADDRESS) \
+		-o $@ $< || { echo "Error: failed to assemble Stage 2 ($<)." >&2; exit 1; }
 
-$(DISK_IMG): $(STAGE1_BIN) $(STAGE2_BIN) $(IMAGE_TOOL) Makefile
-	@$(PYTHON) $(IMAGE_TOOL) build --stage1 $(STAGE1_BIN) --stage2 $(STAGE2_BIN) --image $@ --stage2-sectors $(STAGE2_SECTORS)
+check-toolchain:
+	@missing=0; for tool in $(CROSS_GCC) $(CROSS_LD) $(CROSS_OBJCOPY) $(CROSS_READELF); do \
+		if ! command -v "$$tool" >/dev/null 2>&1; then echo "Error: required i686-elf tool '$$tool' is missing." >&2; missing=1; fi; \
+	done; if [ "$$missing" -ne 0 ]; then \
+		echo "Install an i686-elf GCC/binutils cross-toolchain; Arch guidance is in README.md." >&2; exit 1; \
+	fi
 
-verify: $(DISK_IMG)
-	@$(PYTHON) $(IMAGE_TOOL) verify --stage1 $(STAGE1_BIN) --stage2 $(STAGE2_BIN) --image $(DISK_IMG) --stage2-sectors $(STAGE2_SECTORS)
+$(KERNEL_ENTRY_OBJ): kernel/arch/i386/entry.asm Makefile | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
+	@$(NASM) -f elf32 -g -F dwarf -o $@ $< || { echo "Error: failed to assemble the kernel entry point." >&2; exit 1; }
+
+$(KERNEL_DIR)/%.o: kernel/%.c kernel/include/types.h kernel/drivers/vga/vga.h Makefile | check-toolchain
+	@mkdir -p $(dir $@)
+	@$(CROSS_GCC) $(KERNEL_CFLAGS) -c -o $@ $< || { echo "Error: cross-compilation failed for $<." >&2; exit 1; }
+
+$(KERNEL_ELF): $(KERNEL_OBJECTS) kernel/linker.ld Makefile | check-toolchain
+	@$(CROSS_LD) -m elf_i386 --build-id=none -z noexecstack \
+		--defsym KERNEL_LOAD_ADDRESS=$(KERNEL_LOAD_ADDRESS) \
+		-T kernel/linker.ld -o $@ $(KERNEL_OBJECTS) || { echo "Error: kernel ELF link failed." >&2; exit 1; }
+
+$(KERNEL_BIN): $(KERNEL_ELF) | check-toolchain
+	@$(CROSS_OBJCOPY) -O binary $< $@ || { echo "Error: failed to create the flat kernel binary." >&2; exit 1; }
+
+$(DISK_IMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(IMAGE_TOOL) Makefile
+	@$(PYTHON) $(IMAGE_TOOL) build \
+		--stage1 $(STAGE1_BIN) --stage2 $(STAGE2_BIN) \
+		--kernel $(KERNEL_BIN) --image $@ \
+		--stage2-sectors $(STAGE2_SECTORS) \
+		--kernel-start-lba $(KERNEL_START_LBA) \
+		--kernel-sectors $(KERNEL_SECTORS) \
+		--kernel-load-address $(KERNEL_LOAD_ADDRESS) \
+		--kernel-memory-limit $(KERNEL_MEMORY_LIMIT)
+
+verify: $(DISK_IMG) | check-toolchain
+	@$(PYTHON) $(IMAGE_TOOL) verify \
+		--stage1 $(STAGE1_BIN) --stage2 $(STAGE2_BIN) \
+		--kernel $(KERNEL_BIN) --image $(DISK_IMG) \
+		--stage2-sectors $(STAGE2_SECTORS) \
+		--kernel-start-lba $(KERNEL_START_LBA) \
+		--kernel-sectors $(KERNEL_SECTORS) \
+		--kernel-load-address $(KERNEL_LOAD_ADDRESS) \
+		--kernel-memory-limit $(KERNEL_MEMORY_LIMIT)
+	@$(CROSS_READELF) -h $(KERNEL_ELF) | tee $(BUILD_DIR)/kernel-elf-header.txt
+	@grep -Eq 'Class:[[:space:]]+ELF32' $(BUILD_DIR)/kernel-elf-header.txt || { echo "Error: kernel ELF is not ELF32." >&2; exit 1; }
+	@grep -Eq 'Machine:[[:space:]]+Intel 80386' $(BUILD_DIR)/kernel-elf-header.txt || { echo "Error: kernel ELF target is not i386." >&2; exit 1; }
+	@grep -Eiq "Entry point address:.*$(KERNEL_LOAD_ADDRESS)" $(BUILD_DIR)/kernel-elf-header.txt || { echo "Error: kernel ELF entry does not match the configured load address." >&2; exit 1; }
 
 run: verify
 	@command -v $(QEMU) >/dev/null 2>&1 || { echo "Error: QEMU ('$(QEMU)') is required to run Solace." >&2; exit 1; }

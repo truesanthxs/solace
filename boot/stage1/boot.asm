@@ -60,6 +60,7 @@ start:
 
 stage2_loaded:
     ; A far jump sets CS:IP to the agreed Stage 2 entry address.
+    mov dl, [boot_drive]       ; Pass the original BIOS drive to Stage 2.
     jmp STAGE2_SEGMENT:STAGE2_OFFSET
 
 ; Print a zero-terminated string with BIOS teletype output (INT 10h/AH=0Eh).
@@ -81,7 +82,7 @@ halt:
     jmp .wait
 
 loading_message:
-    db 'Solace BIOS bootloader v0.2.0', 13, 10
+    db 'Solace BIOS bootloader v0.4.0', 13, 10
     db 'Loading second stage from disk...', 13, 10, 0
 
 disk_error_message:

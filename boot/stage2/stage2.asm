@@ -1,4 +1,4 @@
-; Solace v0.3.0 - Real Mode to 32-bit Protected Mode transition
+; Solace v0.4.0 - Load the C kernel, then enter 32-bit Protected Mode
 ; Stage 1 loads this binary at physical address 0x8000.
 
 BITS 16
@@ -12,6 +12,20 @@ VGA_ROW_BYTES          equ 160
 CODE_SELECTOR          equ 0x08
 DATA_SELECTOR          equ 0x10
 
+%ifndef KERNEL_START_LBA
+%define KERNEL_START_LBA 3
+%endif
+%ifndef KERNEL_SECTORS
+%define KERNEL_SECTORS 16
+%endif
+%ifndef KERNEL_LOAD_ADDRESS
+%define KERNEL_LOAD_ADDRESS 0x10000
+%endif
+
+DISK_READ_ATTEMPTS     equ 3
+DISK_SECTORS_PER_TRACK equ 18
+DISK_SECTORS_PER_CYL   equ 36
+
     jmp 0x0000:real_mode_entry ; Normalize CS before referencing ORG-based labels.
 
 real_mode_entry:
@@ -22,11 +36,17 @@ real_mode_entry:
     mov ss, ax
     mov sp, STAGE1_STACK_TOP
     cld
+    mov [boot_drive], dl       ; Preserve the BIOS drive passed by Stage 1.
     sti
 
     ; Keep BIOS video setup in Real Mode; BIOS interrupts are not used after PE.
     mov ax, 0x0003
     int 0x10
+
+    mov si, kernel_loading_message
+    call real_mode_print
+    call load_kernel
+    jc kernel_read_failure
 
     ; Try the fast A20 gate first, then ask the BIOS as a fallback if necessary.
     call enable_fast_a20
@@ -51,6 +71,61 @@ a20_enabled:
 
     ; Reload CS and enter the label assembled with BITS 32.
     jmp CODE_SELECTOR:protected_mode_entry
+
+; Load the raw kernel one sector at a time, so reads never cross a track.
+; The first kernel LBA and reserved count are shared with the image builder.
+load_kernel:
+    mov word [kernel_lba], KERNEL_START_LBA
+    mov word [sectors_remaining], KERNEL_SECTORS
+    mov word [destination_segment], (KERNEL_LOAD_ADDRESS >> 4)
+
+.next_sector:
+    mov byte [disk_retries], DISK_READ_ATTEMPTS
+.retry_read:
+    ; Convert LBA to CHS: cylinder=LBA/36, head=(LBA%36)/18,
+    ; sector=(LBA%18)+1. The 1.44 MB floppy fits in an 8-bit cylinder.
+    mov ax, [kernel_lba]
+    xor dx, dx
+    mov bx, DISK_SECTORS_PER_CYL
+    div bx
+    mov [current_cylinder], al
+
+    mov ax, dx
+    xor dx, dx
+    mov bx, DISK_SECTORS_PER_TRACK
+    div bx
+    mov [current_head], al
+    mov [current_sector], dl
+    inc byte [current_sector]  ; BIOS sector numbering starts at one.
+
+    mov ax, [destination_segment]
+    mov es, ax
+    xor bx, bx                 ; Each sector starts at offset zero.
+    mov ah, 0x02               ; BIOS INT 13h: read sectors.
+    mov al, 1
+    mov ch, [current_cylinder]
+    mov cl, [current_sector]
+    mov dh, [current_head]
+    mov dl, [boot_drive]
+    int 0x13
+    jnc .sector_loaded
+
+    ; Reset the original boot device and retry this same LBA up to three times.
+    xor ah, ah
+    mov dl, [boot_drive]
+    int 0x13
+    dec byte [disk_retries]
+    jnz .retry_read
+    stc
+    ret
+
+.sector_loaded:
+    add word [destination_segment], 0x20 ; Advance the physical buffer by 512 bytes.
+    inc word [kernel_lba]
+    dec word [sectors_remaining]
+    jnz .next_sector
+    clc
+    ret
 
 enable_fast_a20:
     ; System Control Port A (0x92), bit 1 enables A20; clear bit 0 to avoid reset.
@@ -109,6 +184,11 @@ a20_failure:
     call real_mode_print
     jmp real_mode_halt
 
+kernel_read_failure:
+    mov si, kernel_error_message
+    call real_mode_print
+    jmp real_mode_halt
+
 real_mode_print:
     lodsb
     test al, al
@@ -139,61 +219,15 @@ protected_mode_entry:
     mov esp, PROTECTED_STACK_TOP
     cld
 
-    call clear_screen
-
-    mov esi, protected_title
-    mov edi, VGA_TEXT_BUFFER + (8 * VGA_ROW_BYTES)
-    mov bl, 0x0B               ; Bright cyan title.
-    call vga_write_string
-
-    mov esi, version_line
-    mov edi, VGA_TEXT_BUFFER + (10 * VGA_ROW_BYTES)
-    mov bl, 0x0F
-    call vga_write_string
-
-    mov esi, mode_line
-    mov edi, VGA_TEXT_BUFFER + (11 * VGA_ROW_BYTES)
-    call vga_write_string
-
-    mov esi, gdt_line
-    mov edi, VGA_TEXT_BUFFER + (12 * VGA_ROW_BYTES)
-    call vga_write_string
-
-    mov esi, a20_line
-    mov edi, VGA_TEXT_BUFFER + (13 * VGA_ROW_BYTES)
-    call vga_write_string
-
-    mov esi, success_line
-    mov edi, VGA_TEXT_BUFFER + (14 * VGA_ROW_BYTES)
-    mov bl, 0x0A               ; Bright green success line.
-    call vga_write_string
+    ; Flat segmentation and paging-off make this linear address the kernel entry.
+    mov eax, KERNEL_LOAD_ADDRESS
+    jmp eax
 
 protected_mode_halt:
     cli
 .wait:
     hlt
     jmp .wait
-
-; Clear all 80x25 text cells using character+attribute words.
-clear_screen:
-    mov edi, VGA_TEXT_BUFFER
-    mov ecx, 80 * 25
-    mov ax, 0x0720             ; Space with light-gray-on-black attribute.
-    cld
-    rep stosw
-    ret
-
-; Write a zero-terminated string to VGA memory. Inputs: ESI=string, EDI=cell,
-; BL=text attribute. The caller selects each line's screen position.
-vga_write_string:
-    lodsb
-    test al, al
-    jz .done
-    mov ah, bl
-    stosw
-    jmp vga_write_string
-.done:
-    ret
 
 ; Flat 4 GiB GDT: null, 32-bit ring-0 code, and 32-bit ring-0 data.
 ALIGN 8, db 0
@@ -209,18 +243,12 @@ gdt_descriptor:
     dw gdt_end - gdt_start - 1
     dd gdt_start                ; ORG makes this the linear address in the loaded image.
 
-protected_title:
-    db 'SOLACE KERNEL', 0
-version_line:
-    db 'Version: 0.3.0', 0
-mode_line:
-    db 'CPU MODE: 32-bit Protected Mode', 0
-gdt_line:
-    db 'GDT: Initialized', 0
-a20_line:
-    db 'A20: Enabled', 0
-success_line:
-    db 'STATUS: SUCCESS', 0
+kernel_loading_message:
+    db 'Loading C kernel...', 13, 10, 0
+
+kernel_error_message:
+    db 13, 10, 'Error: unable to load the kernel from disk.', 13, 10
+    db 'System halted.', 13, 10, 0
 
 a20_error_message:
     db 13, 10, 'Error: unable to enable or verify A20.', 13, 10
@@ -232,3 +260,20 @@ a20_high_saved:
     db 0
 a20_test_result:
     db 0
+
+boot_drive:
+    db 0
+current_cylinder:
+    db 0
+current_head:
+    db 0
+current_sector:
+    db 0
+disk_retries:
+    db 0
+kernel_lba:
+    dw 0
+sectors_remaining:
+    dw 0
+destination_segment:
+    dw 0
