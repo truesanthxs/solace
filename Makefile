@@ -8,12 +8,17 @@ CROSS_READELF ?= i686-elf-readelf
 
 BUILD_DIR ?= build
 EXCEPTION_TEST ?= none
+VGA_TEST ?= none
+KEYBOARD_TEST ?= none
 STAGE1_BIN := $(BUILD_DIR)/stage1.bin
 STAGE2_BIN := $(BUILD_DIR)/stage2.bin
 KERNEL_DIR := $(BUILD_DIR)/kernel
 KERNEL_ENTRY_OBJ := $(KERNEL_DIR)/arch/i386/entry.o
 KERNEL_INTERRUPTS_OBJ := $(KERNEL_DIR)/arch/i386/interrupts/interrupts.o
 KERNEL_C_OBJS := $(KERNEL_DIR)/kernel.o $(KERNEL_DIR)/drivers/vga/vga.o \
+	$(KERNEL_DIR)/arch/i386/io/io.o \
+	$(KERNEL_DIR)/drivers/serial/serial.o \
+	$(KERNEL_DIR)/drivers/keyboard/keyboard.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/idt.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/isr.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/pic.o \
@@ -33,11 +38,12 @@ KERNEL_SECTORS := 16
 KERNEL_LOAD_ADDRESS := 0x10000
 KERNEL_MEMORY_LIMIT := 0x80000
 
-KERNEL_CFLAGS := -m32 -std=gnu11 -O2 -g -Wall -Wextra \
+KERNEL_CFLAGS := -m32 -std=gnu11 -Os -g -Wall -Wextra \
 	-ffreestanding -fno-builtin -fno-stack-protector \
 	-fno-pie -fno-pic -fno-unwind-tables \
 	-fno-asynchronous-unwind-tables -nostdlib -MMD -MP \
-	-Ikernel/include -Ikernel/drivers/vga -Ikernel/arch/i386/interrupts
+	-Ikernel/include -Ikernel/drivers/vga -Ikernel/drivers/keyboard \
+	-Ikernel/drivers/serial -Ikernel/arch/i386/io -Ikernel/arch/i386/interrupts
 
 ifeq ($(EXCEPTION_TEST),ud2)
 KERNEL_CFLAGS += -DSOLACE_TEST_EXCEPTION_UD2
@@ -47,8 +53,20 @@ else ifneq ($(EXCEPTION_TEST),none)
 $(error EXCEPTION_TEST must be none, ud2, or gp)
 endif
 
+ifeq ($(VGA_TEST),1)
+KERNEL_CFLAGS += -DSOLACE_VGA_TEST
+else ifneq ($(VGA_TEST),none)
+$(error VGA_TEST must be none or 1)
+endif
+
+ifeq ($(KEYBOARD_TEST),1)
+KERNEL_CFLAGS += -DSOLACE_KEYBOARD_TEST
+else ifneq ($(KEYBOARD_TEST),none)
+$(error KEYBOARD_TEST must be none or 1)
+endif
+
 .PHONY: all bootloader kernel image run verify clean debug check-toolchain \
-	exception-test-no-error exception-test-error
+	exception-test-no-error exception-test-error vga-test keyboard-test
 
 all: image
 
@@ -139,10 +157,16 @@ debug: verify
 
 # These separate images deliberately stop in the fatal exception handler.
 exception-test-no-error:
-	$(MAKE) BUILD_DIR=build/exception-test-no-error EXCEPTION_TEST=ud2 image
+	$(MAKE) BUILD_DIR=build/exception-test-no-error EXCEPTION_TEST=ud2 verify
 
 exception-test-error:
-	$(MAKE) BUILD_DIR=build/exception-test-error EXCEPTION_TEST=gp image
+	$(MAKE) BUILD_DIR=build/exception-test-error EXCEPTION_TEST=gp verify
+
+vga-test:
+	$(MAKE) BUILD_DIR=build/vga-test VGA_TEST=1 verify
+
+keyboard-test:
+	$(MAKE) BUILD_DIR=build/keyboard-test KEYBOARD_TEST=1 verify
 
 clean:
 	rm -rf $(BUILD_DIR)

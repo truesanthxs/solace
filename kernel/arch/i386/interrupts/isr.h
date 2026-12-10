@@ -2,6 +2,7 @@
 #define SOLACE_I386_ISR_H
 
 #include "interrupt_frame.h"
+#include "types.h"
 
 typedef void (*irq_handler_t)(void);
 

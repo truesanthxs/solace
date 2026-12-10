@@ -1,4 +1,5 @@
 #include "pic.h"
+#include "io.h"
 
 #define PIC_MASTER_COMMAND 0x20u
 #define PIC_MASTER_DATA    0x21u
@@ -8,16 +9,6 @@
 
 static uint8_t master_mask_value = 0xFFu;
 static uint8_t slave_mask_value = 0xFFu;
-
-static void outb(uint16_t port, uint8_t value)
-{
-    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
-}
-
-static void io_wait(void)
-{
-    outb(0x80u, 0u);
-}
 
 void pic_initialize(void)
 {

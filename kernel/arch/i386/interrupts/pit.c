@@ -1,5 +1,6 @@
 #include "pit.h"
 #include "isr.h"
+#include "io.h"
 
 #define PIT_INPUT_HZ 1193182u
 #define PIT_CHANNEL0 0x40u
@@ -8,11 +9,6 @@
 static volatile uint64_t timer_ticks;
 static uint32_t configured_frequency;
 static uint16_t configured_divisor;
-
-static void outb(uint16_t port, uint8_t value)
-{
-    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
-}
 
 static void timer_irq_handler(void)
 {

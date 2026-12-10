@@ -2,11 +2,11 @@
 
 Solace is an experimental operating system built from scratch, with a long-term goal of becoming a functional 32-bit x86 system. The project advances through small, testable milestones.
 
-**Current development version:** v0.5.0 — Interrupt Management
+**Current development version:** v0.6.0 — Device Drivers
 
 ## Status
 
-Solace v0.5.0 builds on the freestanding i386 C kernel from v0.4.0. It adds a 256-entry IDT, fatal CPU exception diagnostics, normalized Assembly interrupt entries, a remapped and masked pair of legacy PICs, and a 100 Hz PIT timer interrupt. The kernel displays a changing timer tick count and halts safely on fatal exceptions. This remains a small bare-metal development milestone, not a general-purpose operating system.
+Solace v0.6.0 builds on the freestanding i386 kernel and interrupt architecture. It adds shared i386 port-I/O helpers, an IRQ1 PS/2 keyboard driver with a bounded scan-code queue and Set 1 keymap, improved VGA text editing, and a polling COM1 serial driver. The kernel echoes supported keyboard characters to VGA and COM1 while the existing PIT continues to count ticks. This remains a small bare-metal development milestone, not a general-purpose operating system.
 
 The complete build and QEMU boot were verified with the `i686-elf` cross-toolchain. The build deliberately does not fall back to the host compiler.
 
@@ -18,7 +18,7 @@ The complete build and QEMU boot were verified with the `i686-elf` cross-toolcha
 4. Stage 2 enables and verifies A20, loads the flat GDT, sets `CR0.PE`, and far-jumps into 32-bit Protected Mode.
 5. Stage 2 initializes the flat data selectors and stack, then jumps to the loaded kernel entry at `0x10000`.
 6. The kernel Assembly `_start` reinitializes segment registers and the stack, clears `.bss`, and calls C `kernel_main` using the i386 cdecl calling convention.
-7. The C kernel initializes VGA, loads the IDT, remaps the PIC, registers and programs the PIT, unmasks IRQ0, then enables CPU interrupts. It updates the displayed timer count in the normal kernel loop. If `kernel_main` returns, the Assembly entry point halts safely.
+7. The C kernel initializes VGA and COM1, loads the IDT, remaps the PIC, registers and programs the PIT, initializes the PS/2 controller and registers IRQ1, unmasks IRQ0 and (when available) IRQ1, then enables CPU interrupts. The normal kernel loop processes keyboard input, echoes characters, and updates the timer count. If `kernel_main` returns, the Assembly entry point halts safely.
 
 ## Interrupt architecture
 
@@ -35,13 +35,23 @@ eip, cs, eflags
 
 For exceptions where the processor pushes an error code, the stub adds only the vector; other exception and IRQ stubs add a zero error code and the vector. The error-code stubs cover vectors 8, 10–14, 17, and the feature-defined vectors 21, 29, and 30. The common entry clears DF, saves registers and segment selectors, switches to kernel data selector `0x10`, aligns the temporary C call stack, and passes a pointer to the frame using cdecl. It restores the saved state and returns with `IRETD`. Fatal exceptions print the name, vector, error code, and EIP before disabling interrupts and halting.
 
-The master 8259 PIC is remapped to vectors 32–39 and the slave PIC to 40–47. ICW3 configures the master cascade on IRQ2 and the slave cascade identity as IRQ2. Both masks start at `0xFF`; only master IRQ0 is unmasked for the timer, leaving master mask `0xFE` and slave mask `0xFF`. Slave IRQs receive EOI on the slave first and then the master. The unused device IRQs remain masked.
+The master 8259 PIC is remapped to vectors 32–39 and the slave PIC to 40–47. ICW3 configures the master cascade on IRQ2 and the slave cascade identity as IRQ2. Both masks start at `0xFF`; master IRQ0 is unmasked for the timer and master IRQ1 is unmasked only after the keyboard handler and controller are ready. In QEMU this gives master mask `0xFC` and slave mask `0xFF`. If the PS/2 controller is unavailable, IRQ1 remains masked and the timer can still run. Slave IRQs receive EOI on the slave first and then the master. Other device IRQs remain masked.
 
 PIT channel 0 runs in periodic mode 3, using the conventional 1,193,182 Hz input clock. The default request is 100 Hz; the driver rounds the divisor and rejects values that cannot be represented by a nonzero 16-bit divisor. IRQ0 increments a 64-bit tick counter. The main loop reads it with interrupts briefly disabled and updates VGA outside interrupt context. The displayed value is the low 32 bits.
 
-Initialization keeps IF clear from kernel entry through IDT, PIC, and PIT setup. It registers the timer handler, unmasks IRQ0, writes the ready status, then executes `STI`. Fatal exception test builds are separate from the normal image and are never enabled by default.
+Initialization keeps IF clear from kernel entry through IDT, PIC, PIT, and keyboard setup. It registers handlers before unmasking their IRQs, then executes `STI`. Fatal exception and VGA self-test builds use separate images and are never enabled in the normal build.
 
 The GDT uses selector `0x08` for 32-bit ring-0 code and `0x10` for ring-0 data. Stage 2 enables A20 through port `0x92`, verifies that low and high memory addresses no longer alias, and uses BIOS INT 15h as a fallback. A20 allows addressing above 1 MiB without wraparound; this milestone enables it before the mode transition even though the initial kernel is loaded below 1 MiB. BIOS interrupts are used only before entering Protected Mode.
+
+## Hardware I/O and drivers
+
+`kernel/arch/i386/io/io.c` provides `inb`, `outb`, `inw`, `outw`, and `io_wait` with volatile inline Assembly and compiler memory barriers. PIC, PIT, serial, and keyboard code use this small i386-specific interface rather than defining their own port instructions.
+
+The PS/2 driver configures the first 8042 port, enables controller translation to scan code set 1, registers an IRQ1 callback, then lets the kernel unmask IRQ1. The callback checks controller status, reads one scan byte from port `0x60`, and enqueues it without translating or rendering. A 64-byte single-producer/single-consumer scan queue drops the newest scan code when full; normal kernel context processes make and break events. The keymap covers US layout letters, digits, common punctuation, Enter, Tab, and Backspace. Shift and Caps Lock affect case and punctuation; Control plus a letter produces its ASCII control code; Alt and both sides of Shift/Control/Alt are tracked. `E0` extended keys other than right-side modifiers and `E1` Pause sequences are safely ignored. Unsupported keys do not produce characters.
+
+The VGA driver retains 80x25 text output, attributes, scrolling, and cursor positioning. It now handles Backspace by erasing the previous cell, expands Tab to the next four-column stop, rejects out-of-range cursor positions, and exposes cursor get/set calls. Its driver code remains independent of keyboard input.
+
+COM1 uses base address `0x3F8`, divisor 1 for 115200 baud, 8 data bits, no parity, one stop bit, FIFO enabled, and polling transmission. Initialization checks the UART status and scratch-register readback. Character transmission has a bounded polling timeout and reports failure instead of waiting forever. Kernel startup and driver status messages are mirrored to serial when COM1 is available; echoed keyboard input is also sent there. Serial output uses CRLF line endings.
 
 ## Memory layout
 
@@ -77,14 +87,20 @@ The shared build values are `STAGE2_SECTORS=2`, `KERNEL_START_LBA=3`, and `KERNE
 boot/stage1/boot.asm              512-byte BIOS loader for Stage 2
 boot/stage2/stage2.asm            Kernel disk reader and Protected Mode handoff
 kernel/arch/i386/entry.asm        32-bit entry, BSS initialization, cdecl call
+kernel/arch/i386/io/io.c          i386 inb/outb/inw/outw and I/O wait
+kernel/arch/i386/io/io.h          Port-I/O interface
 kernel/arch/i386/interrupts/interrupts.asm  Shared exception and IRQ entries
 kernel/arch/i386/interrupts/idt.c IDT entries, defaults, and LIDT setup
 kernel/arch/i386/interrupts/isr.c Exception diagnostics and dispatch
 kernel/arch/i386/interrupts/pic.c Legacy 8259 PIC remap, masks, and EOI
 kernel/arch/i386/interrupts/pit.c Channel 0 timer and 64-bit ticks
 kernel/arch/i386/interrupts/*.h   Interrupt frame and subsystem interfaces
-kernel/drivers/vga/vga.c          Minimal VGA text driver
-kernel/drivers/vga/vga.h          VGA driver interface
+kernel/drivers/keyboard/keyboard.c PS/2 IRQ1 scan-code and keymap driver
+kernel/drivers/keyboard/keyboard.h Keyboard polling and modifier API
+kernel/drivers/serial/serial.c    Polling COM1 UART driver
+kernel/drivers/serial/serial.h    Serial output interface
+kernel/drivers/vga/vga.c          VGA text driver with editing and scrolling
+kernel/drivers/vga/vga.h          VGA driver and color interface
 kernel/include/types.h            Freestanding integer and size types
 kernel/kernel.c                   C kernel_main and startup screen
 kernel/linker.ld                  ELF layout, entry, symbols, and memory assertion
@@ -144,6 +160,8 @@ make run                 # Boot the complete image in QEMU
 make debug               # Start QEMU paused with GDB stub on port 1234
 make exception-test-no-error # Build a separate image that triggers #UD
 make exception-test-error    # Build a separate image that triggers #GP
+make vga-test                # Build a separate VGA driver self-test image
+make keyboard-test           # Build a separate keyboard queue self-test image
 make clean               # Remove build/
 ```
 
@@ -152,19 +170,30 @@ The exception-test targets only build isolated test images. Run one at a time in
 ```sh
 qemu-system-i386 -drive format=raw,file=build/exception-test-no-error/solace.img,if=floppy -boot a -no-reboot
 qemu-system-i386 -drive format=raw,file=build/exception-test-error/solace.img,if=floppy -boot a -no-reboot
+qemu-system-i386 -drive format=raw,file=build/vga-test/solace.img,if=floppy -boot a
+qemu-system-i386 -drive format=raw,file=build/keyboard-test/solace.img,if=floppy -boot a
 ```
+
+The VGA test image checks character/string output, newline, carriage return, backspace (including at screen origin), scrolling, bottom-right wrapping, and rejected cursor boundaries, then displays `VGA driver self-test: PASS` and halts. The keyboard test image initializes the PS/2 controller, fills each bounded queue, verifies that the 65th entry is dropped while earlier entries remain readable, then displays `PS/2 keyboard queue self-test: PASS` and halts. For the normal interactive demonstration, run `make run` and type in the QEMU window. To keep the VGA window and capture COM1 diagnostics to a file, run:
+
+```sh
+qemu-system-i386 -drive format=raw,file=build/solace.img,if=floppy -boot a \
+  -serial file:build/solace-serial.log -no-reboot
+```
+
+The `build/solace-serial.log` file receives the startup status and typed characters. QEMU's default PS/2 keyboard is the expected input device.
 
 Kernel compilation uses the `i686-elf-gcc` cross-compiler with 32-bit freestanding, no-PIE, no-stack-protector, no-runtime flags and warning checks. The linker and binary conversion use `i686-elf-ld` and `i686-elf-objcopy`. NASM assembles the BIOS stages and 32-bit entry object.
 
 ## VGA driver and startup screen
 
-The C driver writes character/attribute words directly to VGA memory. It supports clearing the 80x25 screen, setting an attribute, writing characters and strings, hexadecimal values, cursor positioning, carriage returns, line breaks, automatic wrapping, and scrolling when output reaches the last row. The kernel screen reports version, architecture, BIOS boot mode, Protected Mode, C as the kernel language, interrupt readiness, PIC masks, and changing timer ticks.
+The VGA driver writes character/attribute words directly to text memory. It supports clearing the screen, configurable attributes, character and string output, hexadecimal values, cursor get/set, CR/LF, Tab, Backspace, wrapping, and scrolling. The kernel screen reports driver status, accepts keyboard input, displays modifier state and PIT ticks, and echoes characters to serial.
 
 ## Verification status and limitations
 
-`make verify` passed: Stage 1 is 512 bytes with signature `55 AA`, the disk image is 1.44 MB, the kernel ELF is ELF32/Intel 80386 with entry `0x10000`, and all payloads fit their reservations. Normal BIOS boot was run in QEMU 11.1.4 with headless VGA-memory inspection. The visible startup text was present and the timer count advanced. QEMU reported IDTR base `0x11210` with limit `0x07FF`, PIC vector bases `0x20`/`0x28`, masks `0xFE`/`0xFF`, and no PIC IRQ left in service after timer delivery. Separate QEMU runs confirmed that #UD (vector 6, no CPU error code) and #GP (vector 13, error code `0x18`) printed diagnostics and halted.
+`make verify` passed: Stage 1 is 512 bytes with signature `55 AA`, the disk image is 1.44 MB, the kernel ELF is ELF32/Intel 80386 with entry `0x10000`, and all payloads fit their reservations. Normal BIOS boot was run in QEMU 11.1.4. The VGA and keyboard queue self-test images reported PASS. In the normal VM, QEMU keyboard injection verified letter input, Shift, Caps Lock, Control-letter mapping, Alt make/release state, ignored extended arrows, and Backspace; the same input appeared on COM1. The PIT tick count advanced, QEMU reported IDT limit `0x07FF`, PIC vectors `0x20`/`0x28`, masks `0xFC`/`0xFF`, and no IRQ left in service. The v0.5.0 isolated #UD and #GP exception tests remain available.
 
-Current limitations: the kernel supports fatal exception reporting only; there is no exception recovery, IRQ nesting, keyboard or other device driver, APIC support, paging, memory manager, heap, filesystem, shell, multitasking, user mode, system calls, ELF loading, or networking. Only the legacy BIOS and dual 8259 PIC path is supported. The timer is a basic tick source, not a timekeeping or scheduling service.
+Current limitations: the keyboard driver assumes an 8042-compatible PS/2 controller with translated Set 1 scan codes and a US keymap. Extended keys beyond right-side modifiers are ignored. The input queues are fixed-size and drop newest entries when full. COM1 is polling-only and may be unavailable; no serial IRQ is used. VGA support assumes legacy color text memory. Fatal exceptions still halt. There is no USB, PCI enumeration, ACPI, APIC support, paging, memory manager, heap, filesystem, shell, multitasking, user mode, system calls, ELF loading, or networking. The PIT is a basic tick source, not a timekeeping or scheduling service.
 
 ## Roadmap
 
@@ -172,5 +201,6 @@ Current limitations: the kernel supports fatal exception reporting only; there i
 - **v0.2.0 — Disk Loading:** two-stage BIOS boot.
 - **v0.3.0 — Protected Mode Transition:** A20, GDT, and 32-bit entry.
 - **v0.4.0 — C Kernel Integration:** freestanding C kernel and VGA text output.
-- **v0.5.0 — Interrupt Management:** IDT, CPU exception reporting, remapped PIC, PIT, and timer ticks (current).
-- **v0.6.0:** future milestone; scope to be defined.
+- **v0.5.0 — Interrupt Management:** IDT, CPU exception reporting, remapped PIC, PIT, and timer ticks.
+- **v0.6.0 — Device Drivers:** i386 port I/O, PS/2 keyboard, VGA editing, and COM1 serial (current).
+- **v0.7.0:** future milestone; scope to be defined.

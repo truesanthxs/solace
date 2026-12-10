@@ -67,12 +67,29 @@ void vga_initialize(void)
 
 void vga_put_char(char character)
 {
+    if (character == '\b') {
+        if (cursor_column != 0u) {
+            --cursor_column;
+        } else if (cursor_row != 0u) {
+            --cursor_row;
+            cursor_column = VGA_COLUMNS - 1u;
+        } else {
+            return;
+        }
+        VGA_MEMORY[cursor_row * VGA_COLUMNS + cursor_column] = make_cell(' ');
+        return;
+    }
     if (character == '\n') {
         advance_line();
         return;
     }
     if (character == '\r') {
         cursor_column = 0;
+        return;
+    }
+    if (character == '\t') {
+        size_t spaces = 4u - (cursor_column & 3u);
+        while (spaces-- != 0u) vga_put_char(' ');
         return;
     }
 
@@ -111,3 +128,65 @@ void vga_set_cursor(size_t column, size_t row)
     cursor_column = column;
     cursor_row = row;
 }
+
+void vga_get_cursor(size_t *column, size_t *row)
+{
+    if (column != 0) *column = cursor_column;
+    if (row != 0) *row = cursor_row;
+}
+
+#ifdef SOLACE_VGA_TEST
+static int cell_is(size_t column, size_t row, char character)
+{
+    return (uint8_t)VGA_MEMORY[row * VGA_COLUMNS + column] == (uint8_t)character;
+}
+
+int vga_self_test(void)
+{
+    vga_initialize();
+    vga_put_char('A');
+    vga_set_cursor(0u, 1u);
+    vga_write_string("string");
+    vga_put_char('\n');
+    vga_write_string("line");
+    vga_set_cursor(0u, 3u);
+    vga_write_string("abc\rZ");
+
+    if (!cell_is(0u, 0u, 'A')) return 11;
+    if (!cell_is(0u, 1u, 's')) return 12;
+    if (!cell_is(0u, 2u, 'l')) return 13;
+    if (!cell_is(0u, 3u, 'Z')) return 14;
+    vga_put_char('\b');
+    vga_put_char('!');
+    if (!cell_is(0u, 3u, '!') || !cell_is(1u, 3u, 'b') ||
+        !cell_is(2u, 3u, 'c')) return 2;
+
+    vga_clear();
+    vga_put_char('\b'); /* Backspace at the origin is safely ignored. */
+    vga_put_char('Q');
+    if (!cell_is(0u, 0u, 'Q')) return 3;
+
+    vga_set_cursor(2u, 4u);
+    vga_set_cursor(VGA_COLUMNS, 4u); /* Rejected; cursor remains within bounds. */
+    vga_put_char('X');
+    if (!cell_is(2u, 4u, 'X')) return 4;
+    vga_set_cursor(0u, 5u);
+    vga_set_cursor(0u, VGA_ROWS); /* Rejected without changing the current row. */
+    vga_put_char('Y');
+    if (!cell_is(0u, 5u, 'Y')) return 5;
+
+    vga_clear();
+    vga_set_cursor(0u, 0u);
+    vga_write_string("discarded\nscroll survivor");
+    vga_set_cursor(0u, VGA_ROWS - 1u);
+    vga_put_char('\n'); /* Scroll one row. */
+    if (!cell_is(0u, 0u, 's') || !cell_is(6u, 0u, ' ')) return 6;
+
+    vga_clear();
+    vga_set_cursor(VGA_COLUMNS - 1u, VGA_ROWS - 1u);
+    vga_put_char('X'); /* Bottom-right write scrolls safely into row 24. */
+    if (!cell_is(VGA_COLUMNS - 1u, VGA_ROWS - 2u, 'X') ||
+        !cell_is(0u, VGA_ROWS - 1u, ' ')) return 7;
+    return 0;
+}
+#endif

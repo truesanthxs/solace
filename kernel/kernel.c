@@ -2,6 +2,44 @@
 #include "idt.h"
 #include "pic.h"
 #include "pit.h"
+#include "keyboard.h"
+#include "serial.h"
+#include "isr.h"
+
+static int serial_ready;
+static size_t input_column;
+static size_t input_row;
+
+static void console_write(const char *text)
+{
+    vga_write_string(text);
+    if (serial_ready) {
+        (void)serial_write_string(text);
+    }
+}
+
+static void write_status(const char *name, int ready)
+{
+    vga_set_attribute(ready ? VGA_COLOR_LIGHT_GREEN : VGA_COLOR_LIGHT_RED);
+    console_write(ready ? "[OK] " : "[FAIL] ");
+    vga_set_attribute(VGA_COLOR_WHITE);
+    console_write(name);
+    console_write("\n");
+}
+
+static void show_modifiers(uint8_t state)
+{
+    vga_set_cursor(0u, 17u);
+    vga_write_string("Modifiers: Shift ");
+    vga_write_string((state & KEYBOARD_MOD_SHIFT) ? "on " : "off");
+    vga_write_string(" Caps ");
+    vga_write_string((state & KEYBOARD_MOD_CAPS) ? "on " : "off");
+    vga_write_string(" Ctrl ");
+    vga_write_string((state & KEYBOARD_MOD_CTRL) ? "on " : "off");
+    vga_write_string(" Alt ");
+    vga_write_string((state & KEYBOARD_MOD_ALT) ? "on " : "off");
+    vga_set_cursor(input_column, input_row);
+}
 
 static void halt_forever(void)
 {
@@ -14,62 +52,136 @@ static void halt_forever(void)
 void kernel_main(void)
 {
     uint64_t displayed_ticks = ~(uint64_t)0;
+    uint8_t displayed_modifiers = 0xFFu;
+    int keyboard_ready;
 
     __asm__ volatile ("cli");
     vga_initialize();
+#ifdef SOLACE_VGA_TEST
+    {
+        int result = vga_self_test();
+        vga_initialize();
+        if (result == 0) {
+            vga_write_string("VGA driver self-test: PASS\n");
+        } else {
+            vga_set_attribute(VGA_COLOR_LIGHT_RED);
+            vga_write_string("VGA driver self-test: FAIL ");
+            vga_write_hex((uint32_t)result);
+            vga_put_char('\n');
+        }
+    }
+    for (;;) __asm__ volatile ("hlt");
+#endif
+#ifdef SOLACE_KEYBOARD_TEST
+    {
+        int result = keyboard_init() == 0 ? keyboard_self_test() : 8;
+        vga_initialize();
+        if (result == 0) {
+            vga_write_string("PS/2 keyboard queue self-test: PASS\n");
+        } else {
+            vga_set_attribute(VGA_COLOR_LIGHT_RED);
+            vga_write_string("PS/2 keyboard queue self-test: FAIL ");
+            vga_write_hex((uint32_t)result);
+            vga_put_char('\n');
+        }
+    }
+    for (;;) __asm__ volatile ("hlt");
+#endif
+    serial_ready = serial_init() == 0;
 
-    vga_set_attribute(0x0Bu);
-    vga_write_string("SOLACE\n");
-    vga_set_attribute(0x0Fu);
-    vga_write_string("Minimal Operating System\n\n");
-    vga_write_string("Version: 0.5.0\n");
-    vga_write_string("Architecture: i386\n");
-    vga_write_string("Boot Mode: BIOS\n");
-    vga_write_string("CPU Mode: Protected Mode\n");
-    vga_write_string("Kernel Language: C\n\n");
-    vga_write_string("Installing IDT, PIC, and PIT...\n");
+    vga_set_attribute(VGA_COLOR_LIGHT_CYAN);
+    console_write("SOLACE\n");
+    vga_set_attribute(VGA_COLOR_WHITE);
+    console_write("Minimal Operating System\n\n");
+    console_write("Version: 0.6.0\n");
+    console_write("Architecture: i386\n\nDrivers:\n");
+    write_status("VGA text mode", 1);
+    if (serial_ready) {
+        write_status("Serial COM1 115200 8N1", 1);
+    } else {
+        write_status("Serial COM1 unavailable", 0);
+    }
 
     /* Entry arrives with IF clear. Keep it clear until all routing is ready. */
     idt_initialize();
     pic_initialize();
+    console_write("Interrupt infrastructure initialized.\n");
     if (pit_initialize(PIT_DEFAULT_FREQUENCY) != 0) {
         vga_set_attribute(0x0Cu);
-        vga_write_string("Error: PIT frequency configuration failed.\n");
-        vga_write_string("System halted.\n");
+        console_write("Error: PIT frequency configuration failed.\nSystem halted.\n");
         halt_forever();
+    }
+    write_status("PIT 100 Hz", 1);
+
+    keyboard_ready = keyboard_init() == 0;
+    if (keyboard_ready) {
+        if (pic_set_mask(1u, 0) != 0) keyboard_ready = 0;
+    }
+    if (keyboard_ready) {
+        write_status("PS/2 keyboard IRQ1", 1);
+    } else {
+        (void)pic_set_mask(1u, 1);
+        write_status("PS/2 keyboard unavailable; IRQ1 masked", 0);
     }
     if (pic_set_mask(0u, 0) != 0) {
         vga_set_attribute(0x0Cu);
-        vga_write_string("Error: unable to unmask timer IRQ.\n");
-        vga_write_string("System halted.\n");
+        console_write("Error: unable to unmask timer IRQ.\nSystem halted.\n");
         halt_forever();
     }
 
-    vga_set_attribute(0x0Au);
-    vga_write_string("Interrupt subsystem ready. Timer: 100 Hz.\n");
-    vga_write_string("Master PIC mask: ");
-    vga_write_hex(pic_master_mask());
-    vga_write_string("  Slave PIC mask: ");
-    vga_write_hex(pic_slave_mask());
-    vga_write_string("\nTimer ticks: 0x00000000\n");
+    console_write("\nKeyboard test: type below.\nInput: ");
+    vga_set_cursor(0u, 16u);
+    vga_write_string("Timer ticks: 0x00000000");
+    show_modifiers(0u);
+    vga_set_cursor(7u, 14u);
+    vga_get_cursor(&input_column, &input_row);
 
     __asm__ volatile ("sti" : : : "memory");
 
 #if defined(SOLACE_TEST_EXCEPTION_UD2)
-    extern void isr_test_no_error_code(void);
     isr_test_no_error_code();
 #elif defined(SOLACE_TEST_EXCEPTION_GP)
-    extern void isr_test_error_code(void);
     isr_test_error_code();
 #endif
 
     for (;;) {
+        int character;
         uint64_t ticks = pit_get_ticks();
+
+        keyboard_poll();
+        while ((character = keyboard_getchar()) >= 0) {
+            if (character == '\b') {
+                vga_set_cursor(input_column, input_row);
+                vga_put_char('\b');
+                vga_get_cursor(&input_column, &input_row);
+                if (serial_ready) (void)serial_write_string("\b \b");
+            } else if (character >= 1 && character <= 26) {
+                vga_set_cursor(input_column, input_row);
+                vga_put_char('^');
+                vga_put_char((char)('A' + character - 1));
+                vga_get_cursor(&input_column, &input_row);
+                if (serial_ready) (void)serial_write_char((char)character);
+            } else {
+                vga_set_cursor(input_column, input_row);
+                vga_put_char((char)character);
+                vga_get_cursor(&input_column, &input_row);
+                if (serial_ready) {
+                    if (character == '\n') (void)serial_write_string("\r\n");
+                    else (void)serial_write_char((char)character);
+                }
+            }
+        }
+
         if (ticks != displayed_ticks) {
-            vga_set_cursor(13u, 12u);
+            vga_set_cursor(13u, 16u);
             vga_write_hex((uint32_t)ticks);
             vga_write_string("      ");
+            vga_set_cursor(input_column, input_row);
             displayed_ticks = ticks;
+        }
+        if (keyboard_get_modifiers() != displayed_modifiers) {
+            displayed_modifiers = keyboard_get_modifiers();
+            show_modifiers(displayed_modifiers);
         }
         __asm__ volatile ("hlt");
     }
