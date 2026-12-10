@@ -6,13 +6,19 @@ CROSS_LD ?= i686-elf-ld
 CROSS_OBJCOPY ?= i686-elf-objcopy
 CROSS_READELF ?= i686-elf-readelf
 
-BUILD_DIR := build
+BUILD_DIR ?= build
+EXCEPTION_TEST ?= none
 STAGE1_BIN := $(BUILD_DIR)/stage1.bin
 STAGE2_BIN := $(BUILD_DIR)/stage2.bin
 KERNEL_DIR := $(BUILD_DIR)/kernel
 KERNEL_ENTRY_OBJ := $(KERNEL_DIR)/arch/i386/entry.o
-KERNEL_C_OBJS := $(KERNEL_DIR)/kernel.o $(KERNEL_DIR)/drivers/vga/vga.o
-KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_C_OBJS)
+KERNEL_INTERRUPTS_OBJ := $(KERNEL_DIR)/arch/i386/interrupts/interrupts.o
+KERNEL_C_OBJS := $(KERNEL_DIR)/kernel.o $(KERNEL_DIR)/drivers/vga/vga.o \
+	$(KERNEL_DIR)/arch/i386/interrupts/idt.o \
+	$(KERNEL_DIR)/arch/i386/interrupts/isr.o \
+	$(KERNEL_DIR)/arch/i386/interrupts/pic.o \
+	$(KERNEL_DIR)/arch/i386/interrupts/pit.o
+KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_INTERRUPTS_OBJ) $(KERNEL_C_OBJS)
 KERNEL_ELF := $(KERNEL_DIR)/kernel.elf
 KERNEL_BIN := $(KERNEL_DIR)/kernel.bin
 DISK_IMG := $(BUILD_DIR)/solace.img
@@ -30,10 +36,19 @@ KERNEL_MEMORY_LIMIT := 0x80000
 KERNEL_CFLAGS := -m32 -std=gnu11 -O2 -g -Wall -Wextra \
 	-ffreestanding -fno-builtin -fno-stack-protector \
 	-fno-pie -fno-pic -fno-unwind-tables \
-	-fno-asynchronous-unwind-tables -nostdlib \
-	-Ikernel/include -Ikernel/drivers/vga
+	-fno-asynchronous-unwind-tables -nostdlib -MMD -MP \
+	-Ikernel/include -Ikernel/drivers/vga -Ikernel/arch/i386/interrupts
 
-.PHONY: all bootloader kernel image run verify clean debug check-toolchain
+ifeq ($(EXCEPTION_TEST),ud2)
+KERNEL_CFLAGS += -DSOLACE_TEST_EXCEPTION_UD2
+else ifeq ($(EXCEPTION_TEST),gp)
+KERNEL_CFLAGS += -DSOLACE_TEST_EXCEPTION_GP
+else ifneq ($(EXCEPTION_TEST),none)
+$(error EXCEPTION_TEST must be none, ud2, or gp)
+endif
+
+.PHONY: all bootloader kernel image run verify clean debug check-toolchain \
+	exception-test-no-error exception-test-error
 
 all: image
 
@@ -71,9 +86,16 @@ $(KERNEL_ENTRY_OBJ): kernel/arch/i386/entry.asm Makefile | $(BUILD_DIR)
 	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
 	@$(NASM) -f elf32 -g -F dwarf -o $@ $< || { echo "Error: failed to assemble the kernel entry point." >&2; exit 1; }
 
+$(KERNEL_INTERRUPTS_OBJ): kernel/arch/i386/interrupts/interrupts.asm Makefile | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
+	@$(NASM) -f elf32 -g -F dwarf -o $@ $< || { echo "Error: failed to assemble the interrupt stubs." >&2; exit 1; }
+
 $(KERNEL_DIR)/%.o: kernel/%.c kernel/include/types.h kernel/drivers/vga/vga.h Makefile | check-toolchain
 	@mkdir -p $(dir $@)
 	@$(CROSS_GCC) $(KERNEL_CFLAGS) -c -o $@ $< || { echo "Error: cross-compilation failed for $<." >&2; exit 1; }
+
+-include $(KERNEL_C_OBJS:.o=.d)
 
 $(KERNEL_ELF): $(KERNEL_OBJECTS) kernel/linker.ld Makefile | check-toolchain
 	@$(CROSS_LD) -m elf_i386 --build-id=none -z noexecstack \
@@ -114,6 +136,13 @@ run: verify
 debug: verify
 	@command -v $(QEMU) >/dev/null 2>&1 || { echo "Error: QEMU ('$(QEMU)') is required for debugging." >&2; exit 1; }
 	$(QEMU) -drive format=raw,file=$(DISK_IMG),if=floppy -boot a -no-reboot -S -s -d int,cpu_reset -D $(BUILD_DIR)/qemu-debug.log
+
+# These separate images deliberately stop in the fatal exception handler.
+exception-test-no-error:
+	$(MAKE) BUILD_DIR=build/exception-test-no-error EXCEPTION_TEST=ud2 image
+
+exception-test-error:
+	$(MAKE) BUILD_DIR=build/exception-test-error EXCEPTION_TEST=gp image
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -91,3 +91,23 @@ void vga_write_string(const char *string)
         ++string;
     }
 }
+
+void vga_write_hex(uint32_t value)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    int shift;
+
+    vga_write_string("0x");
+    for (shift = 28; shift >= 0; shift -= 4) {
+        vga_put_char(digits[(value >> shift) & 0x0Fu]);
+    }
+}
+
+void vga_set_cursor(size_t column, size_t row)
+{
+    if (column >= VGA_COLUMNS || row >= VGA_ROWS) {
+        return;
+    }
+    cursor_column = column;
+    cursor_row = row;
+}
