@@ -8,6 +8,12 @@ STAGE1_STACK_TOP       equ 0x7C00
 PROTECTED_STACK_TOP    equ 0x90000
 VGA_TEXT_BUFFER        equ 0xB8000
 VGA_ROW_BYTES          equ 160
+BOOT_INFO_ADDRESS      equ 0x5000
+BOOT_INFO_MAGIC        equ 0x424C4F53 ; "SOLB" in little-endian memory.
+BOOT_INFO_VERSION      equ 1
+BOOT_INFO_MAX_E820     equ 32
+BOOT_INFO_HEADER_SIZE  equ 16
+E820_ENTRY_SIZE        equ 24
 
 CODE_SELECTOR          equ 0x08
 DATA_SELECTOR          equ 0x10
@@ -45,6 +51,7 @@ real_mode_entry:
 
     mov si, kernel_loading_message
     call real_mode_print
+    call collect_e820_map
     call load_kernel
     jc kernel_read_failure
 
@@ -200,6 +207,83 @@ real_mode_print:
 .done:
     ret
 
+; Collect BIOS E820 descriptors into the fixed boot-info buffer at 0x5000.
+; The kernel treats an absent, malformed, or truncated map as fatal.
+collect_e820_map:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov dword [BOOT_INFO_ADDRESS], BOOT_INFO_MAGIC
+    mov dword [BOOT_INFO_ADDRESS + 4], BOOT_INFO_VERSION
+    mov dword [BOOT_INFO_ADDRESS + 8], 0
+    mov dword [BOOT_INFO_ADDRESS + 12], 0
+    mov dword [e820_continuation], 0
+
+.next_entry:
+    mov ax, [BOOT_INFO_ADDRESS + 8]
+    cmp ax, BOOT_INFO_MAX_E820
+    jae .truncated
+    ; DI = header + count * 24 (count*16 + count*8).
+    mov di, ax
+    shl di, 1
+    shl di, 1
+    shl di, 1
+    mov bx, di
+    shl di, 1
+    add di, bx
+    add di, BOOT_INFO_ADDRESS + BOOT_INFO_HEADER_SIZE
+    mov dword [es:di + 20], 1 ; Valid default for 20-byte BIOS records.
+
+    mov eax, 0xE820
+    mov edx, 0x534D4150       ; 'SMAP'
+    mov ecx, E820_ENTRY_SIZE
+    mov ebx, [e820_continuation]
+    int 0x15
+    jc .failed
+    cmp eax, 0x534D4150
+    jne .failed
+    cmp ecx, 20
+    jb .failed
+    push eax
+    push ecx
+    push ebx
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    pop ebx
+    pop ecx
+    pop eax
+    mov [e820_continuation], ebx
+
+    ; Skip empty descriptors and extended entries marked invalid by firmware.
+    cmp dword [es:di + 8], 0
+    jne .nonzero_length
+    cmp dword [es:di + 12], 0
+    je .continue
+.nonzero_length:
+    cmp ecx, E820_ENTRY_SIZE
+    jb .record_valid
+    test dword [es:di + 20], 1
+    jz .continue
+.record_valid:
+    inc dword [BOOT_INFO_ADDRESS + 8]
+
+.continue:
+    cmp dword [e820_continuation], 0
+    jne .next_entry
+    cmp dword [BOOT_INFO_ADDRESS + 8], 0
+    je .failed
+    mov dword [BOOT_INFO_ADDRESS + 12], 1 ; Complete, valid E820 map.
+    ret
+
+.truncated:
+    mov dword [BOOT_INFO_ADDRESS + 12], 2 ; Kernel must reject truncation.
+.failed:
+    ; Continue so the kernel can display a clear memory-map error and halt.
+    xor ax, ax
+    mov ds, ax
+    ret
+
 real_mode_halt:
     cli
 .wait:
@@ -220,6 +304,7 @@ protected_mode_entry:
     cld
 
     ; Flat segmentation and paging-off make this linear address the kernel entry.
+    mov ebx, BOOT_INFO_ADDRESS
     mov eax, KERNEL_LOAD_ADDRESS
     jmp eax
 
@@ -277,3 +362,5 @@ sectors_remaining:
     dw 0
 destination_segment:
     dw 0
+e820_continuation:
+    dd 0

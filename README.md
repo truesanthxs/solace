@@ -2,11 +2,11 @@
 
 Solace is an experimental operating system built from scratch, with a long-term goal of becoming a functional 32-bit x86 system. The project advances through small, testable milestones.
 
-**Current development version:** v0.6.0 — Device Drivers
+**Current development version:** v0.7.0 — Memory Management
 
 ## Status
 
-Solace v0.6.0 builds on the freestanding i386 kernel and interrupt architecture. It adds shared i386 port-I/O helpers, an IRQ1 PS/2 keyboard driver with a bounded scan-code queue and Set 1 keymap, improved VGA text editing, and a polling COM1 serial driver. The kernel echoes supported keyboard characters to VGA and COM1 while the existing PIT continues to count ticks. This remains a small bare-metal development milestone, not a general-purpose operating system.
+Solace v0.7.0 adds BIOS E820 memory discovery, a bitmap physical page allocator, 32-bit non-PAE paging, a single-address-space virtual memory manager, and a small growing kernel heap. Paging is enabled with a low-memory identity map while the existing VGA, COM1, PS/2 keyboard, IDT/PIC, and PIT continue operating. This remains a small bare-metal development milestone, not a general-purpose operating system.
 
 The complete build and QEMU boot were verified with the `i686-elf` cross-toolchain. The build deliberately does not fall back to the host compiler.
 
@@ -14,11 +14,12 @@ The complete build and QEMU boot were verified with the `i686-elf` cross-toolcha
 
 1. BIOS loads the 512-byte Stage 1 boot sector at `0x7C00`.
 2. Stage 1 saves the BIOS drive number, then loads the two-sector Stage 2 payload from CHS `0:0:2` into `0000:8000`.
-3. Stage 2 initializes Real Mode, reads the fixed kernel reservation from disk one sector at a time through BIOS INT 13h, and retries failures. Kernel reads happen before Protected Mode.
-4. Stage 2 enables and verifies A20, loads the flat GDT, sets `CR0.PE`, and far-jumps into 32-bit Protected Mode.
-5. Stage 2 initializes the flat data selectors and stack, then jumps to the loaded kernel entry at `0x10000`.
-6. The kernel Assembly `_start` reinitializes segment registers and the stack, clears `.bss`, and calls C `kernel_main` using the i386 cdecl calling convention.
-7. The C kernel initializes VGA and COM1, loads the IDT, remaps the PIC, registers and programs the PIT, initializes the PS/2 controller and registers IRQ1, unmasks IRQ0 and (when available) IRQ1, then enables CPU interrupts. The normal kernel loop processes keyboard input, echoes characters, and updates the timer count. If `kernel_main` returns, the Assembly entry point halts safely.
+3. Stage 2 initializes Real Mode and reads the kernel from disk one sector at a time through BIOS INT 13h, retrying failures.
+4. Still in Real Mode, Stage 2 collects BIOS E820 descriptors into the boot-info block at `0x5000`.
+5. Stage 2 enables and verifies A20, loads the flat GDT, sets `CR0.PE`, and far-jumps into 32-bit Protected Mode.
+6. Stage 2 initializes the flat data selectors and stack, passes the boot-info pointer in EBX, and jumps to the kernel entry at `0x10000`.
+7. The kernel Assembly `_start` reinitializes segment registers and the stack, clears `.bss`, and calls C `kernel_main(boot_info)` using i386 cdecl.
+8. The C kernel initializes VGA and COM1, loads the IDT, remaps the PIC, registers and programs the PIT, initializes the PS/2 controller and registers IRQ1, then initializes PMM, VMM, paging, and the heap before enabling CPU interrupts. The normal kernel loop processes keyboard input, echoes characters, and updates the timer count. If `kernel_main` returns, the Assembly entry point halts safely.
 
 ## Interrupt architecture
 
@@ -39,7 +40,7 @@ The master 8259 PIC is remapped to vectors 32–39 and the slave PIC to 40–47.
 
 PIT channel 0 runs in periodic mode 3, using the conventional 1,193,182 Hz input clock. The default request is 100 Hz; the driver rounds the divisor and rejects values that cannot be represented by a nonzero 16-bit divisor. IRQ0 increments a 64-bit tick counter. The main loop reads it with interrupts briefly disabled and updates VGA outside interrupt context. The displayed value is the low 32 bits.
 
-Initialization keeps IF clear from kernel entry through IDT, PIC, PIT, and keyboard setup. It registers handlers before unmasking their IRQs, then executes `STI`. Fatal exception and VGA self-test builds use separate images and are never enabled in the normal build.
+Initialization keeps IF clear from kernel entry through device setup, E820 validation, PMM/VMM initialization, paging activation, and heap setup. It registers handlers before unmasking their IRQs, then executes `STI`. Memory, fatal-exception, and driver self-test builds use separate images and are never enabled in the normal build.
 
 The GDT uses selector `0x08` for 32-bit ring-0 code and `0x10` for ring-0 data. Stage 2 enables A20 through port `0x92`, verifies that low and high memory addresses no longer alias, and uses BIOS INT 15h as a fallback. A20 allows addressing above 1 MiB without wraparound; this milestone enables it before the mode transition even though the initial kernel is loaded below 1 MiB. BIOS interrupts are used only before entering Protected Mode.
 
@@ -53,20 +54,35 @@ The VGA driver retains 80x25 text output, attributes, scrolling, and cursor posi
 
 COM1 uses base address `0x3F8`, divisor 1 for 115200 baud, 8 data bits, no parity, one stop bit, FIFO enabled, and polling transmission. Initialization checks the UART status and scratch-register readback. Character transmission has a bounded polling timeout and reports failure instead of waiting forever. Kernel startup and driver status messages are mirrored to serial when COM1 is available; echoed keyboard input is also sent there. Serial output uses CRLF line endings.
 
+## Memory management
+
+Before Protected Mode, Stage 2 calls BIOS INT 15h E820 with the `SMAP` signature and collects up to 32 records of 24 bytes each. The `boot_info` header contains a magic value, version, record count, and completion flags; each record stores 64-bit base and length, type, and attributes. Records shorter than the required 20-byte form, zero-length records, invalid extended records, failed calls, missing signatures, and truncated maps are rejected or skipped as appropriate. Stage 2 passes the fixed boot-info address `0x5000` to `_start` in EBX, and the entry point passes it to `kernel_main` using i386 cdecl. If E820 is unavailable or invalid, Solace reports the failure and halts before allocating memory; it does not guess installed RAM. The E820 map describes firmware-reported ranges and may omit platform-specific holes such as legacy video memory, so physical memory below 1 MiB is reserved independently.
+
+PMM supports physical addresses below 4 GiB using 4 KiB frames. Three 128 KiB bitmaps cover the 1,048,576 possible frames: E820-usable pages after non-usable ranges take priority, pages unavailable to the allocator, and pages dynamically allocated by PMM. Partial usable pages are excluded; any page overlapped by a reserved map entry is excluded. The first-fit allocator starts at 1 MiB and can limit page-table allocations to below 16 MiB. It tracks E820-usable, free, and dynamically allocated page counts. Free rejects unaligned, reserved, out-of-range, or already-freed pages. All kernel image and BSS storage, the Stage 2 load area, boot-info block, low 1 MiB, and the `0x80000`–`0x8FFFF` stack region are reserved.
+
+The architecture-specific paging module writes CR3, sets CR0.PG with CR4.PAE clear, reads CR0/CR3, and invalidates individual TLB entries with `INVLPG`. VMM uses a 1,024-entry page directory and 1,024-entry page tables, each 4 KiB aligned. Its APIs map, unmap, and query 4 KiB pages with present, writable, and user flags; conflicting or unaligned mappings return errors. The bootstrap address space identity-maps `0x00001000` through `0x00FFFFFF` as supervisor-writable. This keeps the boot stages, kernel code/data/BSS, stack, E820 block, VGA memory, page directory, and page tables accessible immediately after paging is enabled, while leaving the null page unmapped. Page-directory and table frames are allocated below 16 MiB so the bootstrap identity map keeps their table memory addressable. Other physical pages can be mapped into a virtual range without a permanent physical direct map.
+
+The kernel heap occupies virtual `0xD0000000`–`0xD00FFFFF` and grows on demand in 4 KiB pages. Each new page gets a PMM frame and a VMM mapping. The first-fit allocator uses an in-band 16-byte header, 16-byte payload alignment, block splitting, and adjacent-block coalescing. `kmalloc(0)` and requests beyond the 1 MiB arena fail; `kfree` checks exact block starts, rejects invalid and duplicate frees, and reuses freed blocks. The heap is single-core and has no locking or advanced allocator features.
+
 ## Memory layout
 
 | Physical address | Use |
 | --- | --- |
 | `0x07C00`–`0x07DFF` | Stage 1 boot sector |
 | Below `0x07C00` | Real Mode stack (`SS:SP = 0000:7C00`) |
+| `0x05000`–`0x0530F` | E820 boot-info block (784 bytes) |
 | `0x08000`–`0x083FF` | Stage 2 two-sector load area; includes GDT |
-| `0x10000`–`0x11FFF` | Kernel disk load reservation (8 KiB) |
+| `0x10000`–`0x13FFF` | Kernel disk load reservation (32 sectors, 16 KiB) |
 | `0x10000` | Kernel `_start` and linker entry address |
-| Up to `0x80000` | Maximum linked kernel memory end, enforced by the linker script |
-| Below `0x90000` | Protected Mode stack; initial `ESP=0x90000` |
+| `0x10000`–`__kernel_end` | Loaded kernel including `.bss` (below `0x80000`) |
+| `0x10000`–`0x7FFFF` | Kernel and BSS safety range; linker enforces the upper bound |
+| `0x80000`–`0x8FFFF` | Reserved Protected Mode stack area |
+| `0x80000`–`0x8FFFF` | Protected Mode stack; initial `ESP=0x90000` |
 | `0xB8000`–`0xB8F9F` | 80x25 VGA text buffer |
+| `0x00100000` and above | E820-described physical memory; PMM allocates only usable pages |
+| `0xD0000000`–`0xD00FFFFF` | Kernel heap virtual range, mapped on demand |
 
-The kernel reservation and memory limit keep the kernel clear of Stage 1, Stage 2/GDT, and the Protected Mode stack. The flat binary omits ELF `.bss`; `_start` clears the linker-provided BSS range before calling C code.
+Stage 2 reserves 32 sectors for the kernel and loads the raw image at `0x10000`; the linker separately ensures the kernel plus BSS remains below `0x80000`. This keeps the loaded image clear of the Protected Mode stack. The flat binary omits ELF `.bss`; `_start` clears the linker-provided BSS range before calling C code. The bootstrap paging map covers the low 16 MiB with 4 KiB identity mappings, leaving address zero unmapped. E820-reserved ranges are never returned by PMM even when the broad low-memory identity map includes them.
 
 ## Disk image layout
 
@@ -76,10 +92,10 @@ The build creates a 1.44 MB floppy image with 80 cylinders, 2 heads, 18 sectors 
 | --- | --- | --- |
 | 0 | `0:0:1` | Stage 1, exactly 512 bytes, ending in `55 AA` |
 | 1–2 | `0:0:2`–`0:0:3` | Stage 2, reserved size 1,024 bytes |
-| 3–18 | `0:0:4` through `0:1:1` | Kernel, reserved size 8,192 bytes |
-| 19 onward | Remaining floppy sectors | Zero-filled |
+| 3–34 | `0:0:4` through `0:1:17` | Kernel, reserved size 16,384 bytes |
+| 35 onward | Remaining floppy sectors | Zero-filled |
 
-The shared build values are `STAGE2_SECTORS=2`, `KERNEL_START_LBA=3`, and `KERNEL_SECTORS=16`. Stage 2 reads each kernel sector separately and converts its LBA to CHS, so an individual BIOS read never crosses a track. The image builder rejects oversized payloads and verifies that every binary appears at the configured offset without truncation.
+The shared build values are `STAGE2_SECTORS=2`, `KERNEL_START_LBA=3`, and `KERNEL_SECTORS=32`. Stage 2 reads each kernel sector separately and converts its LBA to CHS, so an individual BIOS read never crosses a track. The image builder rejects oversized payloads and verifies that every binary appears at the configured offset without truncation.
 
 ## Kernel structure
 
@@ -87,6 +103,9 @@ The shared build values are `STAGE2_SECTORS=2`, `KERNEL_START_LBA=3`, and `KERNE
 boot/stage1/boot.asm              512-byte BIOS loader for Stage 2
 boot/stage2/stage2.asm            Kernel disk reader and Protected Mode handoff
 kernel/arch/i386/entry.asm        32-bit entry, BSS initialization, cdecl call
+kernel/arch/i386/memory/paging.asm CR3, CR0.PG, INVLPG, and control-register reads
+kernel/arch/i386/memory/paging.c  Paging status helper
+kernel/arch/i386/memory/paging.h  i386 paging operation interface
 kernel/arch/i386/io/io.c          i386 inb/outb/inw/outw and I/O wait
 kernel/arch/i386/io/io.h          Port-I/O interface
 kernel/arch/i386/interrupts/interrupts.asm  Shared exception and IRQ entries
@@ -101,8 +120,16 @@ kernel/drivers/serial/serial.c    Polling COM1 UART driver
 kernel/drivers/serial/serial.h    Serial output interface
 kernel/drivers/vga/vga.c          VGA text driver with editing and scrolling
 kernel/drivers/vga/vga.h          VGA driver and color interface
+kernel/include/boot_info.h        E820 boot-info and memory descriptor layout
 kernel/include/types.h            Freestanding integer and size types
-kernel/kernel.c                   C kernel_main and startup screen
+kernel/mm/pmm.c                   E820-backed physical page bitmap allocator
+kernel/mm/pmm.h                   Physical memory manager API
+kernel/mm/vmm.c                   32-bit page directory and page table manager
+kernel/mm/vmm.h                   Virtual mapping API
+kernel/mm/heap.c                  Growing first-fit kernel heap
+kernel/mm/heap.h                  kmalloc/kfree and heap range API
+kernel/mm/memory_test.c           Isolated PMM/VMM/heap test routine
+kernel/kernel.c                   C kernel startup, memory setup, and device demo
 kernel/linker.ld                  ELF layout, entry, symbols, and memory assertion
 scripts/boot_image.py             Build and verify the floppy image
 Makefile                          Cross-build, verify, run, debug, and clean targets
@@ -162,6 +189,7 @@ make exception-test-no-error # Build a separate image that triggers #UD
 make exception-test-error    # Build a separate image that triggers #GP
 make vga-test                # Build a separate VGA driver self-test image
 make keyboard-test           # Build a separate keyboard queue self-test image
+make memory-test             # Build a separate PMM/VMM/heap test image
 make clean               # Remove build/
 ```
 
@@ -172,9 +200,12 @@ qemu-system-i386 -drive format=raw,file=build/exception-test-no-error/solace.img
 qemu-system-i386 -drive format=raw,file=build/exception-test-error/solace.img,if=floppy -boot a -no-reboot
 qemu-system-i386 -drive format=raw,file=build/vga-test/solace.img,if=floppy -boot a
 qemu-system-i386 -drive format=raw,file=build/keyboard-test/solace.img,if=floppy -boot a
+qemu-system-i386 -drive format=raw,file=build/memory-test/solace.img,if=floppy -boot a
 ```
 
 The VGA test image checks character/string output, newline, carriage return, backspace (including at screen origin), scrolling, bottom-right wrapping, and rejected cursor boundaries, then displays `VGA driver self-test: PASS` and halts. The keyboard test image initializes the PS/2 controller, fills each bounded queue, verifies that the 65th entry is dropped while earlier entries remain readable, then displays `PS/2 keyboard queue self-test: PASS` and halts. For the normal interactive demonstration, run `make run` and type in the QEMU window. To keep the VGA window and capture COM1 diagnostics to a file, run:
+
+The memory test image runs PMM allocation/free, double-free and reserved-page rejection, VMM mapping/translation/conflict/permissions/unmap/remap, TLB replacement, and heap alignment/growth/reuse/invalid-free/failure checks. It displays `[OK] PMM, paging/VMM, and heap tests` after passing. These test targets only build isolated images; the normal kernel does not perform intentional unmapped accesses.
 
 ```sh
 qemu-system-i386 -drive format=raw,file=build/solace.img,if=floppy -boot a \
@@ -191,9 +222,9 @@ The VGA driver writes character/attribute words directly to text memory. It supp
 
 ## Verification status and limitations
 
-`make verify` passed: Stage 1 is 512 bytes with signature `55 AA`, the disk image is 1.44 MB, the kernel ELF is ELF32/Intel 80386 with entry `0x10000`, and all payloads fit their reservations. Normal BIOS boot was run in QEMU 11.1.4. The VGA and keyboard queue self-test images reported PASS. In the normal VM, QEMU keyboard injection verified letter input, Shift, Caps Lock, Control-letter mapping, Alt make/release state, ignored extended arrows, and Backspace; the same input appeared on COM1. The PIT tick count advanced, QEMU reported IDT limit `0x07FF`, PIC vectors `0x20`/`0x28`, masks `0xFC`/`0xFF`, and no IRQ left in service. The v0.5.0 isolated #UD and #GP exception tests remain available.
+`make verify` passed for the normal image, memory test, VGA test, keyboard test, and both v0.5.0 exception images. Stage 1 is 512 bytes with signature `55 AA`; the 1.44 MB disk image contains the 823-byte Stage 2 and 11,491-byte normal kernel within its 16 KiB reservation. QEMU 11.1.4 returned six E820 descriptors; Solace counted 32,639 usable 4 KiB pages (about 127 MiB) and initialized PMM without allocating reserved ranges. The normal boot continued with CR0 `0x80000011`, CR3 `0x00100000`, IDT limit `0x07FF`, and PIC masks `0xFC`/`0xFF`. VGA output, COM1 output, keyboard input/modifiers, and advancing PIT ticks continued after paging activation. Separate VGA, keyboard queue, and PMM/VMM/heap test images each reported PASS; #UD and #GP test images also displayed fatal diagnostics and halted. The latest memory-test image was also booted headlessly in QEMU; serial output included the PMM, paging/VMM, and heap PASS result and remained running at the kernel input loop until the observation timeout.
 
-Current limitations: the keyboard driver assumes an 8042-compatible PS/2 controller with translated Set 1 scan codes and a US keymap. Extended keys beyond right-side modifiers are ignored. The input queues are fixed-size and drop newest entries when full. COM1 is polling-only and may be unavailable; no serial IRQ is used. VGA support assumes legacy color text memory. Fatal exceptions still halt. There is no USB, PCI enumeration, ACPI, APIC support, paging, memory manager, heap, filesystem, shell, multitasking, user mode, system calls, ELF loading, or networking. The PIT is a basic tick source, not a timekeeping or scheduling service.
+Current limitations: E820 reports at most 32 descriptors; truncated or unavailable maps stop memory initialization instead of using a guessed fallback. Physical addressing is limited to 4 GiB, paging uses non-PAE 4 KiB pages, and the bootstrap keeps a broad supervisor identity map for the first 16 MiB. VMM has one kernel address space and no process isolation, page-table reclamation, demand paging, or page-fault recovery. The heap is a single-core first-fit allocator with a fixed 1 MiB virtual limit and no locking. The keyboard driver assumes an 8042-compatible PS/2 controller with translated Set 1 scan codes and a US keymap; most extended keys are ignored and queues drop newest entries when full. COM1 is polling-only and may be unavailable. VGA requires legacy text memory. Fatal exceptions halt. There is no USB, PCI enumeration, ACPI, APIC support, filesystem, shell, multitasking, user mode, system calls, ELF loading, or networking. The PIT remains a basic tick source.
 
 ## Roadmap
 
@@ -202,5 +233,6 @@ Current limitations: the keyboard driver assumes an 8042-compatible PS/2 control
 - **v0.3.0 — Protected Mode Transition:** A20, GDT, and 32-bit entry.
 - **v0.4.0 — C Kernel Integration:** freestanding C kernel and VGA text output.
 - **v0.5.0 — Interrupt Management:** IDT, CPU exception reporting, remapped PIC, PIT, and timer ticks.
-- **v0.6.0 — Device Drivers:** i386 port I/O, PS/2 keyboard, VGA editing, and COM1 serial (current).
-- **v0.7.0:** future milestone; scope to be defined.
+- **v0.6.0 — Device Drivers:** i386 port I/O, PS/2 keyboard, VGA editing, and COM1 serial.
+- **v0.7.0 — Memory Management:** E820, PMM, non-PAE paging, VMM, and kernel heap (current).
+- **v0.8.0:** future milestone; scope to be defined.

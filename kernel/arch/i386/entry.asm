@@ -28,7 +28,9 @@ _start:
     xor eax, eax
     rep stosb
 
-    call kernel_main            ; GCC i386 cdecl: arguments/return use the stack.
+    push ebx                    ; Stage 2 passes the boot-info pointer in EBX.
+    call kernel_main            ; GCC i386 cdecl: first argument is on the stack.
+    add esp, 4
 
 .halt:
     cli                         ; Safe fallback if kernel_main returns.

@@ -10,20 +10,25 @@ BUILD_DIR ?= build
 EXCEPTION_TEST ?= none
 VGA_TEST ?= none
 KEYBOARD_TEST ?= none
+MEMORY_TEST ?= none
 STAGE1_BIN := $(BUILD_DIR)/stage1.bin
 STAGE2_BIN := $(BUILD_DIR)/stage2.bin
 KERNEL_DIR := $(BUILD_DIR)/kernel
 KERNEL_ENTRY_OBJ := $(KERNEL_DIR)/arch/i386/entry.o
 KERNEL_INTERRUPTS_OBJ := $(KERNEL_DIR)/arch/i386/interrupts/interrupts.o
+KERNEL_PAGING_OBJ := $(KERNEL_DIR)/arch/i386/memory/paging-asm.o
 KERNEL_C_OBJS := $(KERNEL_DIR)/kernel.o $(KERNEL_DIR)/drivers/vga/vga.o \
 	$(KERNEL_DIR)/arch/i386/io/io.o \
+	$(KERNEL_DIR)/arch/i386/memory/paging.o \
 	$(KERNEL_DIR)/drivers/serial/serial.o \
 	$(KERNEL_DIR)/drivers/keyboard/keyboard.o \
+	$(KERNEL_DIR)/mm/pmm.o $(KERNEL_DIR)/mm/vmm.o $(KERNEL_DIR)/mm/heap.o \
+	$(KERNEL_DIR)/mm/memory_test.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/idt.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/isr.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/pic.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/pit.o
-KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_INTERRUPTS_OBJ) $(KERNEL_C_OBJS)
+KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_INTERRUPTS_OBJ) $(KERNEL_PAGING_OBJ) $(KERNEL_C_OBJS)
 KERNEL_ELF := $(KERNEL_DIR)/kernel.elf
 KERNEL_BIN := $(KERNEL_DIR)/kernel.bin
 DISK_IMG := $(BUILD_DIR)/solace.img
@@ -34,7 +39,7 @@ IMAGE_TOOL := scripts/boot_image.py
 # These values are passed to Stage 2, the linker script, and the image builder.
 STAGE2_SECTORS := 2
 KERNEL_START_LBA := 3
-KERNEL_SECTORS := 16
+KERNEL_SECTORS := 32
 KERNEL_LOAD_ADDRESS := 0x10000
 KERNEL_MEMORY_LIMIT := 0x80000
 
@@ -43,7 +48,8 @@ KERNEL_CFLAGS := -m32 -std=gnu11 -Os -g -Wall -Wextra \
 	-fno-pie -fno-pic -fno-unwind-tables \
 	-fno-asynchronous-unwind-tables -nostdlib -MMD -MP \
 	-Ikernel/include -Ikernel/drivers/vga -Ikernel/drivers/keyboard \
-	-Ikernel/drivers/serial -Ikernel/arch/i386/io -Ikernel/arch/i386/interrupts
+	-Ikernel/drivers/serial -Ikernel/arch/i386/io -Ikernel/arch/i386/interrupts \
+	-Ikernel/arch/i386/memory -Ikernel/mm
 
 ifeq ($(EXCEPTION_TEST),ud2)
 KERNEL_CFLAGS += -DSOLACE_TEST_EXCEPTION_UD2
@@ -65,8 +71,14 @@ else ifneq ($(KEYBOARD_TEST),none)
 $(error KEYBOARD_TEST must be none or 1)
 endif
 
+ifeq ($(MEMORY_TEST),1)
+KERNEL_CFLAGS += -DSOLACE_MEMORY_TEST
+else ifneq ($(MEMORY_TEST),none)
+$(error MEMORY_TEST must be none or 1)
+endif
+
 .PHONY: all bootloader kernel image run verify clean debug check-toolchain \
-	exception-test-no-error exception-test-error vga-test keyboard-test
+	exception-test-no-error exception-test-error vga-test keyboard-test memory-test
 
 all: image
 
@@ -108,6 +120,11 @@ $(KERNEL_INTERRUPTS_OBJ): kernel/arch/i386/interrupts/interrupts.asm Makefile | 
 	@mkdir -p $(dir $@)
 	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
 	@$(NASM) -f elf32 -g -F dwarf -o $@ $< || { echo "Error: failed to assemble the interrupt stubs." >&2; exit 1; }
+
+$(KERNEL_PAGING_OBJ): kernel/arch/i386/memory/paging.asm Makefile | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	@command -v $(NASM) >/dev/null 2>&1 || { echo "Error: NASM ('$(NASM)') is required." >&2; exit 1; }
+	@$(NASM) -f elf32 -g -F dwarf -o $@ $< || { echo "Error: failed to assemble paging operations." >&2; exit 1; }
 
 $(KERNEL_DIR)/%.o: kernel/%.c kernel/include/types.h kernel/drivers/vga/vga.h Makefile | check-toolchain
 	@mkdir -p $(dir $@)
@@ -167,6 +184,9 @@ vga-test:
 
 keyboard-test:
 	$(MAKE) BUILD_DIR=build/keyboard-test KEYBOARD_TEST=1 verify
+
+memory-test:
+	$(MAKE) BUILD_DIR=build/memory-test MEMORY_TEST=1 verify
 
 clean:
 	rm -rf $(BUILD_DIR)
