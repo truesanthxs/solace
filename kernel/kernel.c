@@ -11,12 +11,10 @@
 #include "heap.h"
 #include "paging.h"
 #include "memory_test.h"
+#include "shell.h"
+#include "version.h"
 
 static int serial_ready;
-static size_t input_column;
-static size_t input_row;
-static size_t timer_row;
-static size_t modifier_row;
 static void console_write(const char *text);
 
 static void console_write_u32(uint32_t value)
@@ -66,20 +64,6 @@ static void write_status(const char *name, int ready)
     console_write("\n");
 }
 
-static void show_modifiers(uint8_t state)
-{
-    vga_set_cursor(0u, modifier_row);
-    vga_write_string("Modifiers: Shift ");
-    vga_write_string((state & KEYBOARD_MOD_SHIFT) ? "on " : "off");
-    vga_write_string(" Caps ");
-    vga_write_string((state & KEYBOARD_MOD_CAPS) ? "on " : "off");
-    vga_write_string(" Ctrl ");
-    vga_write_string((state & KEYBOARD_MOD_CTRL) ? "on " : "off");
-    vga_write_string(" Alt ");
-    vga_write_string((state & KEYBOARD_MOD_ALT) ? "on " : "off");
-    vga_set_cursor(input_column, input_row);
-}
-
 static void halt_forever(void)
 {
     __asm__ volatile ("cli");
@@ -90,8 +74,6 @@ static void halt_forever(void)
 
 void kernel_main(const struct boot_info *boot_info)
 {
-    uint64_t displayed_ticks = ~(uint64_t)0;
-    uint8_t displayed_modifiers = 0xFFu;
     int keyboard_ready;
     uint32_t usable_pages;
 
@@ -133,7 +115,9 @@ void kernel_main(const struct boot_info *boot_info)
     console_write("SOLACE\n");
     vga_set_attribute(VGA_COLOR_WHITE);
     console_write("Minimal Operating System\n\n");
-    console_write("Version: 0.7.0\n");
+    console_write("Version: ");
+    console_write(SOLACE_VERSION);
+    console_write("\n");
     console_write("Architecture: i386\n\nDrivers:\n");
     write_status("VGA text mode", 1);
     if (serial_ready) {
@@ -215,9 +199,7 @@ void kernel_main(const struct boot_info *boot_info)
     console_write_hex32(paging_read_cr3());
     console_write("\nHeap: ");
     console_write_hex32(heap_get_start());
-    console_write("  Size: ");
-    console_write_u32(heap_get_size());
-    console_write(" bytes\n");
+    console_write(" initialized\n\n");
 
 #ifdef SOLACE_MEMORY_TEST
     {
@@ -234,14 +216,22 @@ void kernel_main(const struct boot_info *boot_info)
     }
 #endif
 
-    console_write("\nKeyboard test: type below.\nInput: ");
-    vga_get_cursor(&input_column, &input_row);
-    timer_row = input_row + 1u;
-    modifier_row = timer_row + 1u;
-    vga_set_cursor(0u, timer_row);
-    vga_write_string("Timer ticks: 0x00000000");
-    show_modifiers(0u);
-    vga_set_cursor(input_column, input_row);
+    shell_initialize(serial_ready);
+
+#ifdef SOLACE_SHELL_TEST
+    {
+        int result = shell_self_test();
+        if (result == 0) {
+            shell_write("\nShell self-test: PASS\n");
+        } else {
+            shell_write("\nShell self-test: FAIL ");
+            shell_write_u32((uint32_t)result);
+            shell_write("\n");
+            halt_forever();
+        }
+    }
+    halt_forever();
+#endif
 
     __asm__ volatile ("sti" : : : "memory");
 
@@ -252,44 +242,7 @@ void kernel_main(const struct boot_info *boot_info)
 #endif
 
     for (;;) {
-        int character;
-        uint64_t ticks = pit_get_ticks();
-
-        keyboard_poll();
-        while ((character = keyboard_getchar()) >= 0) {
-            if (character == '\b') {
-                vga_set_cursor(input_column, input_row);
-                vga_put_char('\b');
-                vga_get_cursor(&input_column, &input_row);
-                if (serial_ready) (void)serial_write_string("\b \b");
-            } else if (character >= 1 && character <= 26) {
-                vga_set_cursor(input_column, input_row);
-                vga_put_char('^');
-                vga_put_char((char)('A' + character - 1));
-                vga_get_cursor(&input_column, &input_row);
-                if (serial_ready) (void)serial_write_char((char)character);
-            } else {
-                vga_set_cursor(input_column, input_row);
-                vga_put_char((char)character);
-                vga_get_cursor(&input_column, &input_row);
-                if (serial_ready) {
-                    if (character == '\n') (void)serial_write_string("\r\n");
-                    else (void)serial_write_char((char)character);
-                }
-            }
-        }
-
-        if (ticks != displayed_ticks) {
-            vga_set_cursor(13u, timer_row);
-            vga_write_hex((uint32_t)ticks);
-            vga_write_string("      ");
-            vga_set_cursor(input_column, input_row);
-            displayed_ticks = ticks;
-        }
-        if (keyboard_get_modifiers() != displayed_modifiers) {
-            displayed_modifiers = keyboard_get_modifiers();
-            show_modifiers(displayed_modifiers);
-        }
+        shell_poll();
         __asm__ volatile ("hlt");
     }
 }

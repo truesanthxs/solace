@@ -2,11 +2,11 @@
 
 Solace is an experimental operating system built from scratch, with a long-term goal of becoming a functional 32-bit x86 system. The project advances through small, testable milestones.
 
-**Current development version:** v0.7.0 — Memory Management
+**Current development version:** v0.8.0 — Kernel Shell
 
 ## Status
 
-Solace v0.7.0 adds BIOS E820 memory discovery, a bitmap physical page allocator, 32-bit non-PAE paging, a single-address-space virtual memory manager, and a small growing kernel heap. Paging is enabled with a low-memory identity map while the existing VGA, COM1, PS/2 keyboard, IDT/PIC, and PIT continue operating. This remains a small bare-metal development milestone, not a general-purpose operating system.
+Solace v0.8.0 retains BIOS E820 memory discovery, physical and virtual memory management, and the existing VGA, COM1, PS/2 keyboard, IDT/PIC, and PIT drivers. It adds an interactive kernel shell that reads translated characters from the existing keyboard queue and provides basic system-information commands. Solace remains a small bare-metal development milestone, not a general-purpose operating system.
 
 The complete build and QEMU boot were verified with the `i686-elf` cross-toolchain. The build deliberately does not fall back to the host compiler.
 
@@ -19,7 +19,7 @@ The complete build and QEMU boot were verified with the `i686-elf` cross-toolcha
 5. Stage 2 enables and verifies A20, loads the flat GDT, sets `CR0.PE`, and far-jumps into 32-bit Protected Mode.
 6. Stage 2 initializes the flat data selectors and stack, passes the boot-info pointer in EBX, and jumps to the kernel entry at `0x10000`.
 7. The kernel Assembly `_start` reinitializes segment registers and the stack, clears `.bss`, and calls C `kernel_main(boot_info)` using i386 cdecl.
-8. The C kernel initializes VGA and COM1, loads the IDT, remaps the PIC, registers and programs the PIT, initializes the PS/2 controller and registers IRQ1, then initializes PMM, VMM, paging, and the heap before enabling CPU interrupts. The normal kernel loop processes keyboard input, echoes characters, and updates the timer count. If `kernel_main` returns, the Assembly entry point halts safely.
+8. The C kernel initializes VGA and COM1, loads the IDT, remaps the PIC, registers and programs the PIT, initializes the PS/2 controller and registers IRQ1, then initializes PMM, VMM, paging, and the heap before enabling CPU interrupts. It starts the kernel shell after device and memory setup. The shell consumes characters from the keyboard driver's existing queue while the PIT and interrupts continue running. If `kernel_main` returns, the Assembly entry point halts safely.
 
 ## Interrupt architecture
 
@@ -63,6 +63,23 @@ PMM supports physical addresses below 4 GiB using 4 KiB frames. Three 128 KiB bi
 The architecture-specific paging module writes CR3, sets CR0.PG with CR4.PAE clear, reads CR0/CR3, and invalidates individual TLB entries with `INVLPG`. VMM uses a 1,024-entry page directory and 1,024-entry page tables, each 4 KiB aligned. Its APIs map, unmap, and query 4 KiB pages with present, writable, and user flags; conflicting or unaligned mappings return errors. The bootstrap address space identity-maps `0x00001000` through `0x00FFFFFF` as supervisor-writable. This keeps the boot stages, kernel code/data/BSS, stack, E820 block, VGA memory, page directory, and page tables accessible immediately after paging is enabled, while leaving the null page unmapped. Page-directory and table frames are allocated below 16 MiB so the bootstrap identity map keeps their table memory addressable. Other physical pages can be mapped into a virtual range without a permanent physical direct map.
 
 The kernel heap occupies virtual `0xD0000000`–`0xD00FFFFF` and grows on demand in 4 KiB pages. Each new page gets a PMM frame and a VMM mapping. The first-fit allocator uses an in-band 16-byte header, 16-byte payload alignment, block splitting, and adjacent-block coalescing. `kmalloc(0)` and requests beyond the 1 MiB arena fail; `kfree` checks exact block starts, rejects invalid and duplicate frees, and reuses freed blocks. The heap is single-core and has no locking or advanced allocator features.
+
+## Kernel shell
+
+The shell runs in kernel context after the existing device and memory initialization completes. `shell.c` owns a fixed 127-character line buffer, prompt, echo, and Enter/Backspace editing. `parser.c` splits up to eight space- or tab-separated arguments in place; quoting, escapes, and command history are not implemented. `commands.c` registers the built-in commands and sends output to VGA, with the same text mirrored to COM1 when available. No heap allocation is needed for normal shell input or command execution.
+
+| Command | Description |
+| --- | --- |
+| `help` | List registered commands and descriptions |
+| `clear` | Clear the VGA terminal and reset its cursor/color |
+| `about` | Show the project, architecture, and kernel language |
+| `version` | Show the centralized Solace version string |
+| `cpuinfo` | Show CPUID vendor, basic family/model/stepping, and feature flags |
+| `meminfo` | Show PMM page counts, page size, page directory, and heap mapping capacity |
+| `uptime` | Convert PIT ticks to hours, minutes, and seconds |
+| `reboot` | Request reset using the legacy 8042 keyboard-controller command |
+
+Press Enter to run a command and Backspace to edit the current line. Empty lines are ignored. Input longer than 127 characters is rejected as a whole; parsing accepts at most eight arguments, and current commands take no arguments. The reboot command requires a responding PC-compatible 8042 controller. It waits for the controller input buffer with a bounded timeout and leaves interrupts enabled; if the controller does not reset the machine, the shell reports the failure and remains available. QEMU started with `-no-reboot` exits when the guest requests reset; omit that option to observe the reboot sequence in the emulator. `cpuinfo` checks for CPUID support before reading processor details. Memory and uptime values come from the active PMM, heap, and PIT APIs.
 
 ## Memory layout
 
@@ -129,7 +146,13 @@ kernel/mm/vmm.h                   Virtual mapping API
 kernel/mm/heap.c                  Growing first-fit kernel heap
 kernel/mm/heap.h                  kmalloc/kfree and heap range API
 kernel/mm/memory_test.c           Isolated PMM/VMM/heap test routine
-kernel/kernel.c                   C kernel startup, memory setup, and device demo
+kernel/shell/shell.c              Kernel prompt, fixed input buffer, and editing
+kernel/shell/parser.c             In-place command and bounded-line parsing
+kernel/shell/commands.c           Built-in command registry and handlers
+kernel/shell/*.h                  Shell, parser, and command interfaces
+kernel/shell/parser_test.c        Host-side parser and input-boundary tests
+kernel/include/version.h          Centralized kernel version string
+kernel/kernel.c                   C kernel startup, memory setup, and shell loop
 kernel/linker.ld                  ELF layout, entry, symbols, and memory assertion
 scripts/boot_image.py             Build and verify the floppy image
 Makefile                          Cross-build, verify, run, debug, and clean targets
@@ -190,6 +213,8 @@ make exception-test-error    # Build a separate image that triggers #GP
 make vga-test                # Build a separate VGA driver self-test image
 make keyboard-test           # Build a separate keyboard queue self-test image
 make memory-test             # Build a separate PMM/VMM/heap test image
+make shell-parser-test       # Run host-side parser and input-boundary tests
+make shell-test              # Build a separate kernel shell self-test image
 make clean               # Remove build/
 ```
 
@@ -201,30 +226,31 @@ qemu-system-i386 -drive format=raw,file=build/exception-test-error/solace.img,if
 qemu-system-i386 -drive format=raw,file=build/vga-test/solace.img,if=floppy -boot a
 qemu-system-i386 -drive format=raw,file=build/keyboard-test/solace.img,if=floppy -boot a
 qemu-system-i386 -drive format=raw,file=build/memory-test/solace.img,if=floppy -boot a
+qemu-system-i386 -drive format=raw,file=build/shell-test/solace.img,if=floppy -boot a
 ```
 
 The VGA test image checks character/string output, newline, carriage return, backspace (including at screen origin), scrolling, bottom-right wrapping, and rejected cursor boundaries, then displays `VGA driver self-test: PASS` and halts. The keyboard test image initializes the PS/2 controller, fills each bounded queue, verifies that the 65th entry is dropped while earlier entries remain readable, then displays `PS/2 keyboard queue self-test: PASS` and halts. For the normal interactive demonstration, run `make run` and type in the QEMU window. To keep the VGA window and capture COM1 diagnostics to a file, run:
 
-The memory test image runs PMM allocation/free, double-free and reserved-page rejection, VMM mapping/translation/conflict/permissions/unmap/remap, TLB replacement, and heap alignment/growth/reuse/invalid-free/failure checks. It displays `[OK] PMM, paging/VMM, and heap tests` after passing. These test targets only build isolated images; the normal kernel does not perform intentional unmapped accesses.
+The memory test image runs PMM allocation/free, double-free and reserved-page rejection, VMM mapping/translation/conflict/permissions/unmap/remap, TLB replacement, and heap alignment/growth/reuse/invalid-free/failure checks. It displays `[OK] PMM, paging/VMM, and heap tests` after passing. The shell test image checks command registration, empty and spaced arguments, the eight-argument limit, and line-buffer append/overflow/backspace behavior, then reports `Shell self-test: PASS`. These test targets build isolated images; the normal kernel does not perform intentional invalid accesses.
 
 ```sh
 qemu-system-i386 -drive format=raw,file=build/solace.img,if=floppy -boot a \
   -serial file:build/solace-serial.log -no-reboot
 ```
 
-The `build/solace-serial.log` file receives the startup status and typed characters. QEMU's default PS/2 keyboard is the expected input device.
+The `build/solace-serial.log` file receives startup status, shell prompts, typed characters, and command output. QEMU's default PS/2 keyboard is the expected input device. Try `help`, `version`, `cpuinfo`, `meminfo`, and `uptime` at the `solace>` prompt.
 
 Kernel compilation uses the `i686-elf-gcc` cross-compiler with 32-bit freestanding, no-PIE, no-stack-protector, no-runtime flags and warning checks. The linker and binary conversion use `i686-elf-ld` and `i686-elf-objcopy`. NASM assembles the BIOS stages and 32-bit entry object.
 
 ## VGA driver and startup screen
 
-The VGA driver writes character/attribute words directly to text memory. It supports clearing the screen, configurable attributes, character and string output, hexadecimal values, cursor get/set, CR/LF, Tab, Backspace, wrapping, and scrolling. The kernel screen reports driver status, accepts keyboard input, displays modifier state and PIT ticks, and echoes characters to serial.
+The VGA driver writes character/attribute words directly to text memory. It supports clearing the screen, configurable attributes, character and string output, hexadecimal values, cursor get/set, CR/LF, Tab, Backspace, wrapping, and scrolling. The kernel displays initialization status followed by the shell prompt; typed characters and command output are mirrored to serial when available.
 
 ## Verification status and limitations
 
-`make verify` passed for the normal image, memory test, VGA test, keyboard test, and both v0.5.0 exception images. Stage 1 is 512 bytes with signature `55 AA`; the 1.44 MB disk image contains the 823-byte Stage 2 and 11,491-byte normal kernel within its 16 KiB reservation. QEMU 11.1.4 returned six E820 descriptors; Solace counted 32,639 usable 4 KiB pages (about 127 MiB) and initialized PMM without allocating reserved ranges. The normal boot continued with CR0 `0x80000011`, CR3 `0x00100000`, IDT limit `0x07FF`, and PIC masks `0xFC`/`0xFF`. VGA output, COM1 output, keyboard input/modifiers, and advancing PIT ticks continued after paging activation. Separate VGA, keyboard queue, and PMM/VMM/heap test images each reported PASS; #UD and #GP test images also displayed fatal diagnostics and halted. The latest memory-test image was also booted headlessly in QEMU; serial output included the PMM, paging/VMM, and heap PASS result and remained running at the kernel input loop until the observation timeout.
+`make verify` checks the normal image and isolated test images. `make shell-parser-test` covers empty and whitespace-only commands, in-place argument parsing, the eight-argument boundary, invalid API inputs, the 127-character line boundary, overflow rejection, and backspace recovery. The shell self-test image exercises command registration and line editing in the kernel. QEMU 11.1.4 was used to boot the interactive normal image and send keyboard input through its PS/2 device. The shell returned to its prompt after empty input, reported an unknown command, listed all eight commands, rejected arguments cleanly, and ran repeated commands. CPUID returned the QEMU processor vendor; `meminfo` reported the live 32,639-page E820 usable count, free/used pages, heap mapping, and page directory; `uptime` advanced using PIT ticks. VGA, keyboard queue, PMM/VMM/heap, and exception test image builds remain available.
 
-Current limitations: E820 reports at most 32 descriptors; truncated or unavailable maps stop memory initialization instead of using a guessed fallback. Physical addressing is limited to 4 GiB, paging uses non-PAE 4 KiB pages, and the bootstrap keeps a broad supervisor identity map for the first 16 MiB. VMM has one kernel address space and no process isolation, page-table reclamation, demand paging, or page-fault recovery. The heap is a single-core first-fit allocator with a fixed 1 MiB virtual limit and no locking. The keyboard driver assumes an 8042-compatible PS/2 controller with translated Set 1 scan codes and a US keymap; most extended keys are ignored and queues drop newest entries when full. COM1 is polling-only and may be unavailable. VGA requires legacy text memory. Fatal exceptions halt. There is no USB, PCI enumeration, ACPI, APIC support, filesystem, shell, multitasking, user mode, system calls, ELF loading, or networking. The PIT remains a basic tick source.
+Current limitations: E820 reports at most 32 descriptors; truncated or unavailable maps stop memory initialization instead of using a guessed fallback. Physical addressing is limited to 4 GiB, paging uses non-PAE 4 KiB pages, and the bootstrap keeps a broad supervisor identity map for the first 16 MiB. VMM has one kernel address space and no process isolation, page-table reclamation, demand paging, or page-fault recovery. The heap is a single-core first-fit allocator with a fixed 1 MiB virtual limit and no locking. The kernel shell has a fixed input buffer, eight-argument parser, no quoting or history, and commands currently take no arguments. The keyboard driver assumes an 8042-compatible PS/2 controller with translated Set 1 scan codes and a US keymap; most extended keys are ignored and queues drop newest entries when full. COM1 is polling-only and may be unavailable. VGA requires legacy text memory. Fatal exceptions halt. There is no USB, PCI enumeration, ACPI, APIC support, filesystem, multitasking, user mode, system calls, ELF loading, or networking. The PIT remains a basic tick source.
 
 ## Roadmap
 
@@ -234,5 +260,6 @@ Current limitations: E820 reports at most 32 descriptors; truncated or unavailab
 - **v0.4.0 — C Kernel Integration:** freestanding C kernel and VGA text output.
 - **v0.5.0 — Interrupt Management:** IDT, CPU exception reporting, remapped PIC, PIT, and timer ticks.
 - **v0.6.0 — Device Drivers:** i386 port I/O, PS/2 keyboard, VGA editing, and COM1 serial.
-- **v0.7.0 — Memory Management:** E820, PMM, non-PAE paging, VMM, and kernel heap (current).
-- **v0.8.0:** future milestone; scope to be defined.
+- **v0.7.0 — Memory Management:** E820, PMM, non-PAE paging, VMM, and kernel heap.
+- **v0.8.0 — Kernel Shell:** interactive kernel command line and system-information commands (current).
+- **v0.9.0:** future milestone; scope to be defined.

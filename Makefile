@@ -1,6 +1,7 @@
 NASM ?= nasm
 QEMU ?= qemu-system-i386
 PYTHON ?= python3
+HOST_CC ?= cc
 CROSS_GCC ?= i686-elf-gcc
 CROSS_LD ?= i686-elf-ld
 CROSS_OBJCOPY ?= i686-elf-objcopy
@@ -11,6 +12,7 @@ EXCEPTION_TEST ?= none
 VGA_TEST ?= none
 KEYBOARD_TEST ?= none
 MEMORY_TEST ?= none
+SHELL_TEST ?= none
 STAGE1_BIN := $(BUILD_DIR)/stage1.bin
 STAGE2_BIN := $(BUILD_DIR)/stage2.bin
 KERNEL_DIR := $(BUILD_DIR)/kernel
@@ -24,6 +26,7 @@ KERNEL_C_OBJS := $(KERNEL_DIR)/kernel.o $(KERNEL_DIR)/drivers/vga/vga.o \
 	$(KERNEL_DIR)/drivers/keyboard/keyboard.o \
 	$(KERNEL_DIR)/mm/pmm.o $(KERNEL_DIR)/mm/vmm.o $(KERNEL_DIR)/mm/heap.o \
 	$(KERNEL_DIR)/mm/memory_test.o \
+	$(KERNEL_DIR)/shell/shell.o $(KERNEL_DIR)/shell/parser.o $(KERNEL_DIR)/shell/commands.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/idt.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/isr.o \
 	$(KERNEL_DIR)/arch/i386/interrupts/pic.o \
@@ -49,7 +52,7 @@ KERNEL_CFLAGS := -m32 -std=gnu11 -Os -g -Wall -Wextra \
 	-fno-asynchronous-unwind-tables -nostdlib -MMD -MP \
 	-Ikernel/include -Ikernel/drivers/vga -Ikernel/drivers/keyboard \
 	-Ikernel/drivers/serial -Ikernel/arch/i386/io -Ikernel/arch/i386/interrupts \
-	-Ikernel/arch/i386/memory -Ikernel/mm
+	-Ikernel/arch/i386/memory -Ikernel/mm -Ikernel/shell
 
 ifeq ($(EXCEPTION_TEST),ud2)
 KERNEL_CFLAGS += -DSOLACE_TEST_EXCEPTION_UD2
@@ -77,7 +80,13 @@ else ifneq ($(MEMORY_TEST),none)
 $(error MEMORY_TEST must be none or 1)
 endif
 
-.PHONY: all bootloader kernel image run verify clean debug check-toolchain \
+ifeq ($(SHELL_TEST),1)
+KERNEL_CFLAGS += -DSOLACE_SHELL_TEST
+else ifneq ($(SHELL_TEST),none)
+$(error SHELL_TEST must be none or 1)
+endif
+
+.PHONY: all bootloader kernel image run verify clean debug check-toolchain shell-parser-test shell-test \
 	exception-test-no-error exception-test-error vga-test keyboard-test memory-test
 
 all: image
@@ -187,6 +196,14 @@ keyboard-test:
 
 memory-test:
 	$(MAKE) BUILD_DIR=build/memory-test MEMORY_TEST=1 verify
+
+shell-test:
+	$(MAKE) BUILD_DIR=build/shell-test SHELL_TEST=1 verify
+
+shell-parser-test: kernel/shell/parser_test.c kernel/shell/parser.c kernel/shell/parser.h | $(BUILD_DIR)
+	@$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Ikernel/include -Ikernel/shell \
+		kernel/shell/parser_test.c kernel/shell/parser.c -o $(BUILD_DIR)/shell-parser-test || { echo "Error: shell parser tests failed to compile." >&2; exit 1; }
+	@$(BUILD_DIR)/shell-parser-test
 
 clean:
 	rm -rf $(BUILD_DIR)
